@@ -111,6 +111,9 @@ export function ClipPreviewPlayer({
   const [ytReady, setYtReady] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [fitMode, setFitMode] = useState<"fill" | "fit">("fill");
+  const [frameZoom, setFrameZoom] = useState(1);
+  const [framePanX, setFramePanX] = useState(0); // -30..30%
 
   const clipDuration = Math.max(5, Number((clip.endSeconds - clip.startSeconds).toFixed(1)));
   const [trimStartOffset, setTrimStartOffset] = useState(0);
@@ -419,20 +422,10 @@ export function ClipPreviewPlayer({
 
   const aspectClass =
     aspectRatio === "9:16"
-      ? "aspect-[9/16] max-w-[310px]"
+      ? "aspect-[9/16] h-full max-h-[540px] w-auto"
       : aspectRatio === "1:1"
-        ? "aspect-square max-w-[400px]"
-        : "aspect-video max-w-[540px]";
-
-  // Crop horizontal 16:9 YouTube iframe cleanly to fill vertical 9:16 / 1:1 canvas
-  const ytScaleClass =
-    aspectRatio === "16:9"
-      ? "scale-100"
-      : aspectRatio === "1:1"
-        ? "scale-[1.82]"
-        : clip.splitScreenEnabled
-          ? "scale-[1.75]"
-          : "scale-[3.22]";
+        ? "aspect-square h-full max-h-[420px] w-auto"
+        : "aspect-video w-full max-w-[560px]";
 
   const watermarkPosClass = {
     "top-left": "top-3 left-3",
@@ -452,13 +445,17 @@ export function ClipPreviewPlayer({
         ? Math.round(clip.bgMusicVolume * 35)
         : Math.round(clip.bgMusicVolume * 100);
 
+  const autoZoomBoost =
+    clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1 ? 1.05 : 1;
+  const computedScale = Number((frameZoom * autoZoomBoost).toFixed(3));
+
   return (
-    <div className="flex flex-col items-center justify-between h-full w-full py-3 px-4 select-none">
+    <div className="flex flex-col items-center justify-between h-full w-full py-2.5 px-4 select-none overflow-hidden">
       {/* Live Canvas Container */}
       <div className="flex-1 flex items-center justify-center w-full min-h-0">
         <div
           className={cn(
-            "relative w-full rounded-[1.75rem] border-[4px] border-slate-800/90 bg-slate-950 overflow-hidden shadow-2xl shadow-blue-950/20 flex flex-col transition-all duration-300",
+            "relative rounded-[1.75rem] border-[4px] border-slate-800/90 bg-slate-950 overflow-hidden shadow-2xl shadow-blue-950/20 flex flex-col transition-all duration-300",
             aspectClass
           )}
           style={{
@@ -469,28 +466,46 @@ export function ClipPreviewPlayer({
           {/* Main Speaker Video Pane */}
           <div
             className={cn(
-              "relative w-full overflow-hidden transition-all duration-300 bg-black",
+              "relative w-full overflow-hidden transition-all duration-300 bg-black flex items-center justify-center",
               clip.splitScreenEnabled && aspectRatio === "9:16" ? "h-1/2" : "h-full"
             )}
           >
+            {/* Soft blurred ambient backdrop when in Fit (full-frame) mode */}
+            {fitMode === "fit" && youtubeId && (
+              <img
+                src={`https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`}
+                alt=""
+                aria-hidden="true"
+                className="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl opacity-45 pointer-events-none"
+              />
+            )}
+
             {youtubeId ? (
-              <div className="absolute inset-0 overflow-hidden pointer-events-none">
-                {/* Real YouTube IFrame scaled & center-cropped for 9:16 active speaker view */}
+              <div className="absolute inset-0 overflow-hidden pointer-events-none flex items-center justify-center">
+                {/* Exact mathematical 16:9 wrapper so YouTube never leaves top/bottom letterbox bars in Fill mode */}
                 <div
-                  ref={ytContainerRef}
                   className={cn(
-                    "w-full h-full transition-transform duration-700 origin-center",
-                    ytScaleClass,
-                    clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1
-                      ? "brightness-105"
-                      : ""
+                    "relative shrink-0 transition-transform duration-500 ease-out",
+                    fitMode === "fill"
+                      ? aspectRatio === "16:9"
+                        ? "w-full h-full"
+                        : "h-full aspect-video min-w-full"
+                      : "w-full aspect-video max-h-full"
                   )}
-                />
+                  style={{
+                    transform: `translateX(${framePanX}%) scale(${computedScale})`,
+                  }}
+                >
+                  <div ref={ytContainerRef} className="w-full h-full" />
+                </div>
                 {!ytReady && (
                   <img
                     src={`https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`}
                     alt="YouTube video preview"
-                    className="absolute inset-0 w-full h-full object-cover"
+                    className={cn(
+                      "absolute inset-0 w-full h-full",
+                      fitMode === "fill" ? "object-cover" : "object-contain"
+                    )}
                   />
                 )}
               </div>
@@ -502,11 +517,12 @@ export function ClipPreviewPlayer({
                 muted={muted}
                 playsInline
                 className={cn(
-                  "w-full h-full object-cover transition-transform duration-700",
-                  clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1
-                    ? "scale-110"
-                    : "scale-100"
+                  "w-full h-full transition-transform duration-500",
+                  fitMode === "fill" ? "object-cover" : "object-contain"
                 )}
+                style={{
+                  transform: `translateX(${framePanX}%) scale(${computedScale})`,
+                }}
               />
             )}
 
@@ -704,8 +720,73 @@ export function ClipPreviewPlayer({
         </div>
       </div>
 
+      {/* Quick Framing Controls (Fill / Fit / Zoom / Pan) */}
+      <div className="w-full max-w-lg mt-2.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+        <div className="inline-flex items-center p-0.5 rounded-lg border border-border bg-card">
+          <button
+            type="button"
+            onClick={() => {
+              setFitMode("fill");
+              setFrameZoom(1);
+              setFramePanX(0);
+            }}
+            className={cn(
+              "px-2.5 py-1 rounded-md font-semibold transition-colors",
+              fitMode === "fill"
+                ? "bg-[#3782F7] text-white"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Fill 9:16
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFitMode("fit");
+              setFrameZoom(1);
+              setFramePanX(0);
+            }}
+            className={cn(
+              "px-2.5 py-1 rounded-md font-semibold transition-colors",
+              fitMode === "fit"
+                ? "bg-[#3782F7] text-white"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Fit Full Frame
+          </button>
+        </div>
+
+        <div className="flex items-center gap-3 text-muted-foreground">
+          <label className="flex items-center gap-1.5">
+            <span className="font-semibold">Zoom</span>
+            <input
+              type="range"
+              min={0.85}
+              max={1.6}
+              step={0.05}
+              value={frameZoom}
+              onChange={(e) => setFrameZoom(parseFloat(e.target.value))}
+              className="w-16 accent-[#3782F7] h-1.5"
+            />
+          </label>
+          <label className="flex items-center gap-1.5">
+            <span className="font-semibold">Pan</span>
+            <input
+              type="range"
+              min={-25}
+              max={25}
+              step={1}
+              value={framePanX}
+              onChange={(e) => setFramePanX(parseInt(e.target.value, 10))}
+              className="w-16 accent-[#3782F7] h-1.5"
+            />
+          </label>
+        </div>
+      </div>
+
       {/* Simple No-Timeline Playback & Trim Controls */}
-      <div className="w-full max-w-lg mt-4 rounded-2xl border border-border bg-card p-3.5 space-y-3 shadow-sm">
+      <div className="w-full max-w-lg mt-2 rounded-2xl border border-border bg-card p-3 space-y-2.5 shadow-sm">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
             <span className="text-foreground font-semibold">{formatTimecode(currentTime)}</span>
