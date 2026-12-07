@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 240 20% 99%;
+    --foreground: 224 71% 4%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 71% 4%;
+    --primary: 263 84% 58%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 12% 94%;
+    --secondary-foreground: 224 71% 10%;
+    --muted: 240 12% 94%;
+    --muted-foreground: 220 9% 46%;
+    --accent: 189 94% 43%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 10% 88%;
+    --input: 240 10% 88%;
+    --ring: 263 84% 58%;
+    --radius: 0.75rem;
+  }
+
+  .dark {
+    --background: 240 24% 5%;
+    --foreground: 210 40% 98%;
+    --card: 240 20% 8%;
+    --card-foreground: 210 40% 98%;
+    --primary: 263 84% 62%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 16% 14%;
+    --secondary-foreground: 210 40% 98%;
+    --muted: 240 16% 14%;
+    --muted-foreground: 215 20% 65%;
+    --accent: 189 94% 43%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 14% 17%;
+    --input: 240 14% 17%;
+    --ring: 263 84% 62%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased selection:bg-violet-500/30 selection:text-violet-200;
+  }
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 92, 246, 0.5);
+}
+
+.glass-panel {
+  @apply bg-card/80 backdrop-blur-xl border border-border/80;
+}
+
+.gradient-text {
+  @apply bg-gradient-to-r from-violet-400 via-fuchsia-400 to-cyan-400 bg-clip-text text-transparent;
+}

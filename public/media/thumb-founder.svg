@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" fill="none">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="640" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#065F46"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#bg2)"/>
+  <path d="M60 270 L180 220 L290 235 L420 135 L570 75" stroke="#34D399" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="420" cy="135" r="8" fill="#34D399"/>
+  <circle cx="570" cy="75" r="10" fill="#FACC15"/>
+  <rect x="72" y="54" width="210" height="44" rx="10" fill="#10B981" fill-opacity="0.2" stroke="#34D399" stroke-width="1.5"/>
+  <text x="177" y="82" font-family="sans-serif" font-size="18" font-weight="800" fill="#A7F3D0" text-anchor="middle">$50K MRR PLAYBOOK</text>
+  <rect x="165" y="278" width="310" height="36" rx="8" fill="#7C3AED"/>
+  <text x="320" y="302" font-family="sans-serif" font-size="16" font-weight="800" fill="#FFFFFF" text-anchor="middle">0 AD SPEND -> VIRAL SHORTS</text>
+</svg>

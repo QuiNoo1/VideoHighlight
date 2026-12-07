@@ -1,0 +1,1134 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import {
+  ArrowLeft,
+  Calendar,
+  Check,
+  CheckSquare,
+  Download,
+  ExternalLink,
+  Flame,
+  Gamepad2,
+  Languages,
+  Layers,
+  Loader2,
+  Music2,
+  Palette,
+  ScanFace,
+  Sparkles,
+  Square,
+  Subtitles,
+  Type,
+  Wand2,
+  ZoomIn,
+} from "lucide-react";
+import { ClipPreviewPlayer } from "@/components/editor/clip-preview-player";
+import { ScheduleClipModal } from "@/components/editor/schedule-clip-modal";
+import { useToast } from "@/components/providers";
+import { Badge, Button, Modal, Skeleton, Switch } from "@/components/ui/primitives";
+import {
+  CAPTION_TEMPLATES,
+  GAMEPLAY_LIBRARY,
+  LANGUAGES,
+  MUSIC_LIBRARY,
+} from "@/lib/constants";
+import { cn, formatDuration, scoreColor } from "@/lib/utils";
+import type { BrandKitRecord, ClipRecord, ProjectRecord } from "@/types";
+
+type RightTab = "captions" | "hook" | "layout" | "audio" | "brand";
+
+interface ExportResult {
+  exportedUrl: string;
+  fileSizeBytes: number;
+  renderedWithFfmpeg: boolean;
+  ffmpegCommand: string;
+  assPreview: string;
+  resolution: string;
+}
+
+export default function ProjectEditorPage() {
+  const params = useParams<{ id: string }>();
+  const projectId = params?.id;
+  const { toast } = useToast();
+
+  const [project, setProject] = useState<ProjectRecord | null>(null);
+  const [clips, setClips] = useState<ClipRecord[]>([]);
+  const [brandKit, setBrandKit] = useState<BrandKitRecord | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const [selectedClipId, setSelectedClipId] = useState<string>("");
+  const [currentTime, setCurrentTime] = useState(0);
+  const [rightTab, setRightTab] = useState<RightTab>("captions");
+  const [saving, setSaving] = useState(false);
+
+  // Batch edit mode
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchIds, setBatchIds] = useState<string[]>([]);
+  const [applyingBatch, setApplyingBatch] = useState(false);
+
+  // Inline word editing
+  const [editingWordId, setEditingWordId] = useState<string | null>(null);
+  const [editingWordDraft, setEditingWordDraft] = useState("");
+
+  // AI action states
+  const [regeneratingHook, setRegeneratingHook] = useState(false);
+  const [translating, setTranslating] = useState(false);
+
+  // Export & Schedule Modals
+  const [exporting, setExporting] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+
+  const loadProject = useCallback(async () => {
+    if (!projectId) return;
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("Project not found");
+      const data = await res.json();
+      setProject(data.project);
+      const sorted: ClipRecord[] = (data.project.clips || []).sort(
+        (a: ClipRecord, b: ClipRecord) => b.viralityScore - a.viralityScore
+      );
+      setClips(sorted);
+      setBrandKit(data.brandKit || null);
+      if (sorted.length > 0 && !selectedClipId) {
+        setSelectedClipId(sorted[0].id);
+      }
+    } catch {
+      toast({ title: "Could not load project", variant: "error" });
+    } finally {
+      setLoading(false);
+    }
+  }, [projectId, selectedClipId, toast]);
+
+  useEffect(() => {
+    loadProject();
+  }, [loadProject]);
+
+  const activeClip = useMemo(
+    () => clips.find((c) => c.id === selectedClipId) || clips[0] || null,
+    [clips, selectedClipId]
+  );
+
+  const persistClipPatch = useCallback(
+    async (clipId: string, patch: Partial<ClipRecord>) => {
+      // Optimistic local state update
+      setClips((prev) =>
+        prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c))
+      );
+      setSaving(true);
+      try {
+        const res = await fetch(`/api/clips/${clipId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) throw new Error("Save failed");
+      } catch {
+        toast({ title: "Could not save clip changes", variant: "error" });
+      } finally {
+        setSaving(false);
+      }
+    },
+    [toast]
+  );
+
+  const handleWordEditCommit = () => {
+    if (!activeClip || !editingWordId) return;
+    const trimmed = editingWordDraft.trim();
+    if (!trimmed) {
+      setEditingWordId(null);
+      return;
+    }
+
+    if (
+      activeClip.captionLanguage !== "en" &&
+      activeClip.translatedWords?.[activeClip.captionLanguage]
+    ) {
+      const updatedLangWords = activeClip.translatedWords[activeClip.captionLanguage].map((w) =>
+        w.id === editingWordId ? { ...w, word: trimmed } : w
+      );
+      persistClipPatch(activeClip.id, {
+        translatedWords: {
+          ...activeClip.translatedWords,
+          [activeClip.captionLanguage]: updatedLangWords,
+        },
+      });
+    } else {
+      const updatedWords = activeClip.transcriptWords.map((w) =>
+        w.id === editingWordId ? { ...w, word: trimmed } : w
+      );
+      persistClipPatch(activeClip.id, { transcriptWords: updatedWords });
+    }
+    setEditingWordId(null);
+  };
+
+  const handleRegenerateHook = async () => {
+    if (!activeClip) return;
+    setRegeneratingHook(true);
+    try {
+      const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "regenerate_hook" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed");
+      if (data.clip) {
+        setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
+      }
+      toast({
+        title: "Fresh AI Hook Generated",
+        description: data.viralityTip || "Hook & CTA updated on your canvas.",
+        variant: "success",
+      });
+    } catch {
+      toast({ title: "Could not regenerate hook", variant: "error" });
+    } finally {
+      setRegeneratingHook(false);
+    }
+  };
+
+  const handleTranslateCaptions = async (targetLanguage: string) => {
+    if (!activeClip) return;
+    setTranslating(true);
+    try {
+      const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "translate_captions", targetLanguage }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Translation failed");
+      if (data.clip) {
+        setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
+      }
+      const langLabel = LANGUAGES.find((l) => l.code === targetLanguage)?.label || targetLanguage;
+      toast({
+        title: `Captions translated to ${langLabel}`,
+        description: "Word-by-word timestamps automatically preserved.",
+        variant: "success",
+      });
+    } catch {
+      toast({ title: "Translation failed", variant: "error" });
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const handleApplyBatchStyle = async () => {
+    if (!activeClip || batchIds.length === 0) return;
+    setApplyingBatch(true);
+    try {
+      const stylePatch = {
+        captionTemplate: activeClip.captionTemplate,
+        wordByWordHighlight: activeClip.wordByWordHighlight,
+        showHookBanner: activeClip.showHookBanner,
+        hookPosition: activeClip.hookPosition,
+        aiFaceTracking: activeClip.aiFaceTracking,
+        splitScreenEnabled: activeClip.splitScreenEnabled,
+        splitScreenGameplay: activeClip.splitScreenGameplay,
+        autoZoomTransitions: activeClip.autoZoomTransitions,
+        bRollOverlay: activeClip.bRollOverlay,
+        bgMusicTrack: activeClip.bgMusicTrack,
+        bgMusicVolume: activeClip.bgMusicVolume,
+        autoDucking: activeClip.autoDucking,
+        brandKitEnabled: activeClip.brandKitEnabled,
+      };
+
+      const res = await fetch("/api/clips/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clipIds: batchIds, patch: stylePatch }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Batch update failed");
+
+      const updatedMap = new Map((data.clips as ClipRecord[]).map((c) => [c.id, c]));
+      setClips((prev) => prev.map((c) => updatedMap.get(c.id) || c));
+      toast({
+        title: `Applied style to ${data.updatedCount} clips`,
+        description: "Captions, layout, music & brand kit synced across selected clips.",
+        variant: "success",
+      });
+      setBatchMode(false);
+      setBatchIds([]);
+    } catch {
+      toast({ title: "Batch edit failed", variant: "error" });
+    } finally {
+      setApplyingBatch(false);
+    }
+  };
+
+  const handleExportHd = async () => {
+    if (!activeClip) return;
+    setExporting(true);
+    try {
+      const res = await fetch(`/api/clips/${activeClip.id}/export`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Export failed");
+      setExportResult(data);
+      toast({
+        title: "HD MP4 Export Ready!",
+        description: data.renderedWithFfmpeg
+          ? "Rendered cleanly via FFmpeg pipeline."
+          : "Prepared downloadable clip + FFmpeg/ASS spec.",
+        variant: "success",
+      });
+    } catch (err) {
+      toast({
+        title: "Export error",
+        description: err instanceof Error ? err.message : "Try again",
+        variant: "error",
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const displayWords = useMemo(() => {
+    if (!activeClip) return [];
+    if (
+      activeClip.captionLanguage !== "en" &&
+      activeClip.translatedWords?.[activeClip.captionLanguage]?.length
+    ) {
+      return activeClip.translatedWords[activeClip.captionLanguage];
+    }
+    return activeClip.transcriptWords;
+  }, [activeClip]);
+
+  if (loading) {
+    return (
+      <div className="h-screen bg-background p-6 flex flex-col gap-4">
+        <Skeleton className="h-14 w-full" />
+        <div className="grid grid-cols-12 gap-4 flex-1">
+          <Skeleton className="col-span-3 h-full" />
+          <Skeleton className="col-span-5 h-full" />
+          <Skeleton className="col-span-4 h-full" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!project || !activeClip) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center p-6 text-center">
+        <h1 className="font-display font-bold text-2xl">Project not ready or not found</h1>
+        <p className="text-sm text-muted-foreground mt-2">
+          Return to your dashboard to inspect processing status or create a new project.
+        </p>
+        <Link href="/dashboard" className="mt-5">
+          <Button>
+            <ArrowLeft className="w-4 h-4" /> Back to Dashboard
+          </Button>
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen lg:h-screen flex flex-col bg-background text-foreground lg:overflow-hidden">
+      {/* Top Action Bar */}
+      <header className="h-14 shrink-0 border-b border-border bg-card/90 backdrop-blur-xl px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <Link
+            href="/dashboard"
+            className="w-8 h-8 rounded-lg border border-border bg-background hover:bg-secondary flex items-center justify-center text-muted-foreground hover:text-foreground shrink-0"
+            title="Back to Dashboard"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </Link>
+          <div className="min-w-0">
+            <h1 className="font-display font-bold text-sm sm:text-base truncate">
+              {project.title}
+            </h1>
+            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+              <span className="font-semibold text-violet-400">{project.aspectRatio}</span>
+              <span>•</span>
+              <span>{clips.length} Viral Clips</span>
+              <span>•</span>
+              <span>{saving ? "Saving..." : "All changes saved"}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setScheduleOpen(true)}
+          >
+            <Calendar className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden sm:inline">Schedule Post</span>
+          </Button>
+          <Button size="sm" onClick={handleExportHd} disabled={exporting}>
+            {exporting ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Rendering HD...
+              </>
+            ) : (
+              <>
+                <Download className="w-3.5 h-3.5" />
+                Export HD MP4
+              </>
+            )}
+          </Button>
+        </div>
+      </header>
+
+      {/* Main 3-Panel Studio Workspace */}
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+        {/* LEFT PANEL: AI Ranked Clips + Batch Edit Mode */}
+        <aside className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-border bg-card/40 flex flex-col min-h-0">
+          <div className="p-3.5 border-b border-border flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                <Flame className="w-3.5 h-3.5 text-orange-400" /> AI Viral Clips
+              </h2>
+            </div>
+            <button
+              onClick={() => {
+                setBatchMode((m) => !m);
+                setBatchIds(batchMode ? [] : clips.map((c) => c.id));
+              }}
+              className={cn(
+                "px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex items-center gap-1",
+                batchMode
+                  ? "bg-violet-600 text-white border-violet-500"
+                  : "bg-secondary/70 text-muted-foreground border-border hover:text-foreground"
+              )}
+            >
+              <Layers className="w-3 h-3" />
+              {batchMode ? "Cancel Batch" : "Batch Edit"}
+            </button>
+          </div>
+
+          {batchMode && (
+            <div className="p-3 bg-violet-500/10 border-b border-violet-500/25 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-violet-300">
+                  {batchIds.length} of {clips.length} selected
+                </span>
+                <button
+                  onClick={() =>
+                    setBatchIds(batchIds.length === clips.length ? [] : clips.map((c) => c.id))
+                  }
+                  className="text-violet-400 hover:underline font-medium"
+                >
+                  {batchIds.length === clips.length ? "Unselect all" : "Select all"}
+                </button>
+              </div>
+              <Button
+                size="sm"
+                className="w-full"
+                disabled={batchIds.length === 0 || applyingBatch}
+                onClick={handleApplyBatchStyle}
+              >
+                {applyingBatch ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                Apply Current Style to {batchIds.length} Clips
+              </Button>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+            {clips.map((clip, idx) => {
+              const isSelected = clip.id === activeClip.id;
+              const isChecked = batchIds.includes(clip.id);
+              return (
+                <div
+                  key={clip.id}
+                  onClick={() => {
+                    setSelectedClipId(clip.id);
+                    setCurrentTime(0);
+                  }}
+                  className={cn(
+                    "rounded-xl border p-3 cursor-pointer transition-all space-y-2",
+                    isSelected
+                      ? "border-violet-500 bg-violet-500/12 ring-1 ring-violet-500/40"
+                      : "border-border bg-card hover:border-violet-500/40"
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {batchMode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setBatchIds((prev) =>
+                              prev.includes(clip.id)
+                                ? prev.filter((id) => id !== clip.id)
+                                : [...prev, clip.id]
+                            );
+                          }}
+                          className="text-violet-400 shrink-0"
+                        >
+                          {isChecked ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4 text-muted-foreground" />
+                          )}
+                        </button>
+                      )}
+                      <span className="text-[11px] font-mono text-muted-foreground">
+                        #{idx + 1}
+                      </span>
+                      <span className="text-[11px] font-mono text-muted-foreground">
+                        {formatDuration(clip.durationSeconds)}
+                      </span>
+                    </div>
+
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black border shrink-0",
+                        scoreColor(clip.viralityScore)
+                      )}
+                    >
+                      {clip.viralityScore}/100
+                    </span>
+                  </div>
+
+                  <p className="text-xs sm:text-sm font-bold text-foreground leading-snug line-clamp-2">
+                    {clip.title}
+                  </p>
+
+                  <p className="text-[11px] text-muted-foreground leading-relaxed line-clamp-2">
+                    {clip.viralityReason}
+                  </p>
+
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-secondary text-muted-foreground font-semibold">
+                      {clip.captionTemplate}
+                    </span>
+                    {clip.splitScreenEnabled && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 font-semibold">
+                        Split-Screen
+                      </span>
+                    )}
+                    {clip.captionLanguage !== "en" && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-semibold uppercase">
+                        {clip.captionLanguage}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* CENTER PANEL: Live 9:16 Video Preview + Trim Handles */}
+        <section className="lg:col-span-5 bg-gradient-to-b from-background via-secondary/20 to-background flex items-center justify-center min-h-[540px] lg:min-h-0">
+          <ClipPreviewPlayer
+            clip={activeClip}
+            aspectRatio={project.aspectRatio}
+            brandKit={brandKit}
+            currentTime={currentTime}
+            onTimeChange={setCurrentTime}
+            onTrimChange={(startSeconds, endSeconds) =>
+              persistClipPatch(activeClip.id, {
+                startSeconds,
+                endSeconds,
+                durationSeconds: Math.max(3, Number((endSeconds - startSeconds).toFixed(1))),
+              })
+            }
+          />
+        </section>
+
+        {/* RIGHT PANEL: Speed Editing Controls */}
+        <aside className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-border bg-card/50 flex flex-col min-h-0">
+          {/* Tab Bar */}
+          <div className="grid grid-cols-5 border-b border-border bg-card p-1.5 gap-1">
+            {(
+              [
+                { id: "captions", label: "Captions", icon: Subtitles },
+                { id: "hook", label: "Hook", icon: Type },
+                { id: "layout", label: "Layout", icon: ScanFace },
+                { id: "audio", label: "Audio", icon: Music2 },
+                { id: "brand", label: "Brand", icon: Palette },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => setRightTab(tab.id)}
+                  className={cn(
+                    "flex flex-col items-center justify-center gap-1 py-2 rounded-xl text-[11px] font-semibold transition-all",
+                    rightTab === tab.id
+                      ? "bg-violet-600 text-white shadow"
+                      : "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
+                  )}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Tab Content */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-5">
+            {/* 1. TRANSCRIPT & CAPTIONS TAB */}
+            {rightTab === "captions" && (
+              <>
+                {/* Caption Templates */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Caption Template
+                    </h3>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-muted-foreground">Word Highlight</span>
+                      <Switch
+                        checked={activeClip.wordByWordHighlight}
+                        onCheckedChange={(val) =>
+                          persistClipPatch(activeClip.id, { wordByWordHighlight: val })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {CAPTION_TEMPLATES.map((tpl) => {
+                      const active = activeClip.captionTemplate === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          onClick={() =>
+                            persistClipPatch(activeClip.id, { captionTemplate: tpl.id })
+                          }
+                          className={cn(
+                            "p-2 rounded-xl border text-center transition-all",
+                            active
+                              ? "border-violet-500 bg-violet-500/15 ring-1 ring-violet-500/40"
+                              : "border-border bg-background hover:bg-secondary/50"
+                          )}
+                        >
+                          <div className="h-8 rounded-lg bg-slate-950 flex items-center justify-center mb-1 px-1 overflow-hidden">
+                            <span className={cn("text-[11px]", tpl.previewClass)}>
+                              {tpl.id === "OFF" ? "Hidden" : "VIRAL"}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-semibold">{tpl.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Translate Captions */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2">
+                  <label className="text-xs font-bold text-foreground flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Languages className="w-4 h-4 text-emerald-400" />
+                      AI Caption Translation
+                    </span>
+                    {translating && <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400" />}
+                  </label>
+                  <select
+                    value={activeClip.captionLanguage}
+                    disabled={translating}
+                    onChange={(e) => handleTranslateCaptions(e.target.value)}
+                    className="w-full h-9 px-3 rounded-lg border border-input bg-card text-xs font-medium text-foreground"
+                  >
+                    {LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.flag} {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Interactive Word-by-Word Transcript Editor */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Transcript (Click any word to fix typo)
+                    </h3>
+                    <span className="text-[10px] text-muted-foreground">
+                      {displayWords.length} words
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-border bg-background p-3.5 flex flex-wrap gap-1.5 leading-relaxed">
+                    {displayWords.map((w) => {
+                      const isCurrent = currentTime >= w.start && currentTime <= w.end + 0.12;
+                      const isEditing = editingWordId === w.id;
+
+                      if (isEditing) {
+                        return (
+                          <input
+                            key={w.id}
+                            autoFocus
+                            value={editingWordDraft}
+                            onChange={(e) => setEditingWordDraft(e.target.value)}
+                            onBlur={handleWordEditCommit}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") handleWordEditCommit();
+                              if (e.key === "Escape") setEditingWordId(null);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-violet-600/25 border border-violet-500 text-xs font-semibold text-foreground w-24 focus:outline-none"
+                          />
+                        );
+                      }
+
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => {
+                            setCurrentTime(w.start);
+                            setEditingWordId(w.id);
+                            setEditingWordDraft(w.word);
+                          }}
+                          className={cn(
+                            "px-1.5 py-0.5 rounded text-xs transition-colors",
+                            isCurrent
+                              ? "bg-violet-600 text-white font-bold"
+                              : "hover:bg-secondary text-foreground/90"
+                          )}
+                          title={`Jump to ${w.start}s & edit word`}
+                        >
+                          {w.word}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* 2. HOOK TITLE & CTA TAB */}
+            {rightTab === "hook" && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">Show Hook Banner & CTA</p>
+                    <p className="text-xs text-muted-foreground">
+                      Displays scroll-stopping title overlay during the clip
+                    </p>
+                  </div>
+                  <Switch
+                    checked={activeClip.showHookBanner}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { showHookBanner: val })
+                    }
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Top Hook Title
+                    </label>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleRegenerateHook}
+                      disabled={regeneratingHook}
+                    >
+                      {regeneratingHook ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Wand2 className="w-3.5 h-3.5 text-violet-400" />
+                      )}
+                      Regenerate with AI
+                    </Button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={activeClip.hookTitle}
+                    onChange={(e) =>
+                      persistClipPatch(activeClip.id, { hookTitle: e.target.value })
+                    }
+                    className="w-full p-3 rounded-xl border border-input bg-background text-sm font-semibold text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Call-to-Action Pill
+                  </label>
+                  <input
+                    type="text"
+                    value={activeClip.hookCta}
+                    onChange={(e) =>
+                      persistClipPatch(activeClip.id, { hookCta: e.target.value })
+                    }
+                    className="w-full h-10 px-3 rounded-xl border border-input bg-background text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Hook Banner Position
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(["top", "center"] as const).map((pos) => (
+                      <button
+                        key={pos}
+                        onClick={() => persistClipPatch(activeClip.id, { hookPosition: pos })}
+                        className={cn(
+                          "py-2 rounded-xl border text-xs font-semibold capitalize",
+                          activeClip.hookPosition === pos
+                            ? "border-violet-500 bg-violet-500/15 text-foreground"
+                            : "border-border bg-background text-muted-foreground"
+                        )}
+                      >
+                        {pos} Overlay
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3.5">
+                  <p className="text-xs font-bold text-emerald-400 mb-1">
+                    AI Virality Analysis ({activeClip.viralityScore}/100)
+                  </p>
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    {activeClip.viralityReason}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* 3. LAYOUT & VISUALS TAB */}
+            {rightTab === "layout" && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <ScanFace className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
+                    <div>
+                      <p className="text-sm font-semibold">AI Face Tracking</p>
+                      <p className="text-xs text-muted-foreground">
+                        Auto-centers active speaker in {project.aspectRatio} frame
+                      </p>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={activeClip.aiFaceTracking}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { aiFaceTracking: val })
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <ZoomIn className="w-4 h-4 text-violet-400 mt-0.5 shrink-0" />
+                    <div>
+                      <p className="text-sm font-semibold">Auto-Zoom Punch Transitions</p>
+                      <p className="text-xs text-muted-foreground">
+                        Subtle dynamic zoom-ins on hook and key emphasis beats
+                      </p>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={activeClip.autoZoomTransitions}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { autoZoomTransitions: val })
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <Sparkles className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                    <div>
+                      <p className="text-sm font-semibold">AI B-Roll Cutaway Overlay</p>
+                      <p className="text-xs text-muted-foreground">
+                        Adds visual pattern-interrupt moments mid-clip
+                      </p>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={activeClip.bRollOverlay}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { bRollOverlay: val })
+                    }
+                  />
+                </div>
+
+                {/* Split-Screen Gameplay */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-start gap-2.5">
+                      <Gamepad2 className="w-4 h-4 text-fuchsia-400 mt-0.5 shrink-0" />
+                      <div>
+                        <p className="text-sm font-semibold">Split-Screen Gameplay Mode</p>
+                        <p className="text-xs text-muted-foreground">
+                          High-retention visual loop on the lower 50%
+                        </p>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={activeClip.splitScreenEnabled}
+                      onCheckedChange={(val) =>
+                        persistClipPatch(activeClip.id, { splitScreenEnabled: val })
+                      }
+                    />
+                  </div>
+
+                  {activeClip.splitScreenEnabled && (
+                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border/60">
+                      {GAMEPLAY_LIBRARY.map((g) => {
+                        const selected = activeClip.splitScreenGameplay === g.id;
+                        return (
+                          <button
+                            key={g.id}
+                            onClick={() =>
+                              persistClipPatch(activeClip.id, { splitScreenGameplay: g.id })
+                            }
+                            className={cn(
+                              "rounded-xl border p-2.5 text-left transition-all",
+                              selected
+                                ? "border-violet-500 bg-violet-500/15"
+                                : "border-border hover:bg-secondary/60"
+                            )}
+                          >
+                            <div
+                              className={cn(
+                                "h-10 rounded-lg bg-gradient-to-r mb-2 flex items-end p-1.5",
+                                g.accent
+                              )}
+                            >
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-black/60 text-white">
+                                {g.category}
+                              </span>
+                            </div>
+                            <p className="text-xs font-semibold truncate">{g.name}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 4. AUDIO TAB */}
+            {rightTab === "audio" && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div>
+                    <p className="text-sm font-semibold">Auto-Ducking Behind Speech</p>
+                    <p className="text-xs text-muted-foreground">
+                      Automatically drops music -12dB whenever speaker talks
+                    </p>
+                  </div>
+                  <Switch
+                    checked={activeClip.autoDucking}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { autoDucking: val })
+                    }
+                  />
+                </div>
+
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>Music Volume</span>
+                    <span className="font-mono text-violet-400">
+                      {Math.round(activeClip.bgMusicVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.8}
+                    step={0.02}
+                    value={activeClip.bgMusicVolume}
+                    onChange={(e) =>
+                      persistClipPatch(activeClip.id, {
+                        bgMusicVolume: parseFloat(e.target.value),
+                      })
+                    }
+                    className="w-full accent-violet-500"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Royalty-Free Music Library
+                  </h3>
+                  <div className="space-y-2">
+                    {MUSIC_LIBRARY.map((track) => {
+                      const active = activeClip.bgMusicTrack === track.id;
+                      return (
+                        <button
+                          key={track.id}
+                          onClick={() =>
+                            persistClipPatch(activeClip.id, { bgMusicTrack: track.id })
+                          }
+                          className={cn(
+                            "w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-left transition-all",
+                            active
+                              ? "border-violet-500 bg-violet-500/15"
+                              : "border-border bg-background hover:bg-secondary/50"
+                          )}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <div
+                              className={cn(
+                                "w-8 h-8 rounded-lg flex items-center justify-center",
+                                active ? "bg-violet-600 text-white" : "bg-secondary text-muted-foreground"
+                              )}
+                            >
+                              <Music2 className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <p className="text-xs font-bold text-foreground">{track.name}</p>
+                              <p className="text-[11px] text-muted-foreground">{track.mood}</p>
+                            </div>
+                          </div>
+                          {active && <Check className="w-4 h-4 text-violet-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 5. BRAND KIT TAB */}
+            {rightTab === "brand" && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-border bg-background p-3.5">
+                  <div>
+                    <p className="text-sm font-semibold">Apply Brand Kit</p>
+                    <p className="text-xs text-muted-foreground">
+                      Overlay logo watermark, custom font & accent colors
+                    </p>
+                  </div>
+                  <Switch
+                    checked={activeClip.brandKitEnabled}
+                    onCheckedChange={(val) =>
+                      persistClipPatch(activeClip.id, { brandKitEnabled: val })
+                    }
+                  />
+                </div>
+
+                {brandKit && (
+                  <div className="rounded-2xl border border-border bg-background p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold">{brandKit.name}</span>
+                      <Badge>Active</Badge>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5 text-xs">
+                      <div className="p-2.5 rounded-lg bg-secondary/60">
+                        <p className="text-muted-foreground text-[10px] uppercase">Font</p>
+                        <p className="font-semibold mt-0.5">{brandKit.fontFamily}</p>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-secondary/60">
+                        <p className="text-muted-foreground text-[10px] uppercase">Watermark</p>
+                        <p className="font-semibold mt-0.5 truncate">{brandKit.watermarkText}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      {[
+                        { label: "Primary", hex: brandKit.primaryColor },
+                        { label: "Secondary", hex: brandKit.secondaryColor },
+                        { label: "Caption Pop", hex: brandKit.captionAccent },
+                      ].map((swatch) => (
+                        <div
+                          key={swatch.label}
+                          className="flex-1 rounded-lg border border-border p-2 flex items-center gap-2"
+                        >
+                          <span
+                            className="w-4 h-4 rounded-full shrink-0 border border-white/20"
+                            style={{ backgroundColor: swatch.hex }}
+                          />
+                          <span className="text-[10px] font-medium truncate">{swatch.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <Link href="/settings?tab=brand" className="block pt-1">
+                      <Button variant="outline" size="sm" className="w-full">
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Customize Brand Kit in Settings
+                      </Button>
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* HD MP4 Export Result Modal */}
+      <Modal
+        open={Boolean(exportResult)}
+        onClose={() => setExportResult(null)}
+        title="HD MP4 Export Ready"
+        subtitle={exportResult?.resolution}
+      >
+        {exportResult && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-bold text-emerald-400">
+                  {exportResult.renderedWithFfmpeg
+                    ? "Rendered with local FFmpeg H.264/AAC pipeline"
+                    : "Export package ready for download"}
+                </p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  File size: {(exportResult.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB •
+                  Word-by-word ASS captions generated
+                </p>
+              </div>
+              <a
+                href={exportResult.exportedUrl}
+                download={`ssemble-${activeClip.id}.mp4`}
+                className="shrink-0"
+              >
+                <Button size="sm">
+                  <Download className="w-4 h-4" />
+                  Download MP4
+                </Button>
+              </a>
+            </div>
+
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-1.5">
+                FFmpeg Render Command
+              </p>
+              <pre className="p-3 rounded-xl bg-slate-950 text-cyan-300 text-[11px] overflow-x-auto font-mono border border-border">
+                {exportResult.ffmpegCommand}
+              </pre>
+            </div>
+
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-1.5">
+                Generated Karaoke ASS Subtitle Script
+              </p>
+              <pre className="p-3 rounded-xl bg-slate-950 text-violet-200 text-[11px] max-h-40 overflow-auto font-mono border border-border">
+                {exportResult.assPreview}
+              </pre>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Schedule Modal */}
+      <ScheduleClipModal
+        open={scheduleOpen}
+        onClose={() => setScheduleOpen(false)}
+        clips={clips.map((c) => ({
+          id: c.id,
+          title: c.title,
+          hookTitle: c.hookTitle,
+          viralityScore: c.viralityScore,
+          projectTitle: project.title,
+        }))}
+        defaultClipId={activeClip.id}
+      />
+    </div>
+  );
+}
