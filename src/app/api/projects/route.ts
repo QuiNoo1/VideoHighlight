@@ -3,7 +3,7 @@ import path from "path";
 import { NextResponse } from "next/server";
 import { getSystemCapabilities } from "@/lib/env";
 import { enqueueProjectProcessing } from "@/lib/queue";
-import { getDb, mutateDb } from "@/lib/store";
+import { getDb, mutateDb, DATA_DIR } from "@/lib/store";
 import { extractVideoTitleFromUrl, uid } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectRecord, ProjectSourceType } from "@/types";
 
@@ -53,7 +53,7 @@ export async function POST(request: Request) {
         sourceType = "UPLOAD";
         const ext = path.extname(file.name) || ".mp4";
         const safeName = `${uid("vid")}${ext.replace(/[^a-zA-Z0-9.]/g, "")}`;
-        const uploadsDir = path.join(process.cwd(), ".data", "uploads");
+        const uploadsDir = path.join(DATA_DIR, "uploads");
         fs.mkdirSync(uploadsDir, { recursive: true });
         const buffer = Buffer.from(await file.arrayBuffer());
         fs.writeFileSync(path.join(uploadsDir, safeName), buffer);

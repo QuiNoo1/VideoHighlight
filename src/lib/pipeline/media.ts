@@ -144,7 +144,14 @@ export async function exportClipToMp4(params: {
   assPreview: string;
 }> {
   const exportsDir = path.join(process.cwd(), "public", "exports");
-  fs.mkdirSync(exportsDir, { recursive: true });
+  let canWritePublicExports = !process.env.VERCEL;
+  if (canWritePublicExports) {
+    try {
+      fs.mkdirSync(exportsDir, { recursive: true });
+    } catch {
+      canWritePublicExports = false;
+    }
+  }
 
   const words =
     params.clip.captionLanguage !== "en" && params.clip.translatedWords?.[params.clip.captionLanguage]
@@ -179,7 +186,7 @@ export async function exportClipToMp4(params: {
     brandKit: params.brandKit,
   });
 
-  if (hasFfmpegBinary() && localInput) {
+  if (canWritePublicExports && hasFfmpegBinary() && localInput) {
     try {
       // Scale to fast 720p vertical/square/landscape for instant interactive export (<3s)
       const fastDims =
@@ -223,7 +230,7 @@ export async function exportClipToMp4(params: {
   }
 
   // Fallback: copy source video if present so user still gets a valid downloadable MP4
-  if (localInput && fs.existsSync(localInput)) {
+  if (canWritePublicExports && localInput && fs.existsSync(localInput)) {
     fs.copyFileSync(localInput, outputPath);
     const stats = fs.statSync(outputPath);
     return {

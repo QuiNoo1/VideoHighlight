@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { NextResponse } from "next/server";
+import { DATA_DIR } from "@/lib/store";
 
 const MIME_BY_EXT: Record<string, string> = {
   ".mp4": "video/mp4",
@@ -15,7 +16,7 @@ export async function GET(
 ) {
   const { filename } = await context.params;
   const safeName = path.basename(filename);
-  const filePath = path.join(process.cwd(), ".data", "uploads", safeName);
+  const filePath = path.join(DATA_DIR, "uploads", safeName);
 
   if (!fs.existsSync(filePath)) {
     return NextResponse.json({ error: "File not found" }, { status: 404 });

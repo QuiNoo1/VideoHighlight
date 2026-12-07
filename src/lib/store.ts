@@ -1,4 +1,5 @@
 import fs from "fs";
+import os from "os";
 import path from "path";
 import type {
   BrandKitRecord,
@@ -21,7 +22,9 @@ export interface LocalDatabase {
   creditTransactions: CreditTransactionRecord[];
 }
 
-const DATA_DIR = path.join(process.cwd(), ".data");
+export const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), "ssemble-ai-data")
+  : path.join(process.cwd(), ".data");
 const DB_FILE = path.join(DATA_DIR, "db.json");
 
 function makeSeedWords(sentence: string, duration: number): TranscriptWord[] {
