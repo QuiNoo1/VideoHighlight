@@ -499,24 +499,32 @@ function createSeedDatabase(): LocalDatabase {
 
 const globalForStore = globalThis as unknown as {
   __ssembleDb?: LocalDatabase;
+  __ssembleDbMtime?: number;
 };
 
 function ensureLoaded(): LocalDatabase {
-  if (globalForStore.__ssembleDb) {
-    return globalForStore.__ssembleDb;
-  }
   try {
     if (fs.existsSync(DB_FILE)) {
+      const mtime = fs.statSync(DB_FILE).mtimeMs;
+      if (globalForStore.__ssembleDb && globalForStore.__ssembleDbMtime === mtime) {
+        return globalForStore.__ssembleDb;
+      }
       const raw = fs.readFileSync(DB_FILE, "utf8");
       const parsed = JSON.parse(raw) as LocalDatabase;
       if (parsed && parsed.user && Array.isArray(parsed.projects)) {
         globalForStore.__ssembleDb = parsed;
+        globalForStore.__ssembleDbMtime = mtime;
         return parsed;
       }
     }
   } catch {
-    // Re-seed if corrupted
+    // Fall back to in-memory or seed below
   }
+
+  if (globalForStore.__ssembleDb) {
+    return globalForStore.__ssembleDb;
+  }
+
   const seeded = createSeedDatabase();
   saveDb(seeded);
   return seeded;
@@ -527,6 +535,7 @@ export function saveDb(db: LocalDatabase): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf8");
+    globalForStore.__ssembleDbMtime = fs.statSync(DB_FILE).mtimeMs;
   } catch {
     // Keep in memory if filesystem is read-only
   }

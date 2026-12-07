@@ -2,12 +2,13 @@ import fs from "fs";
 import path from "path";
 import { NextResponse } from "next/server";
 import { getSystemCapabilities } from "@/lib/env";
-import { enqueueProjectProcessing } from "@/lib/queue";
+import { advanceAllActiveProjects, enqueueProjectProcessing } from "@/lib/queue";
 import { getDb, mutateDb, DATA_DIR } from "@/lib/store";
 import { extractVideoTitleFromUrl, uid } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectRecord, ProjectSourceType } from "@/types";
 
 export async function GET() {
+  await advanceAllActiveProjects();
   const db = getDb();
   const projects = db.projects
     .map((p) => ({

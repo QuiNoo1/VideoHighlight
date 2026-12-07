@@ -95,22 +95,28 @@ export default function DashboardPage() {
   }, [fetchProjects]);
 
   // Poll /api/projects/[id]/status for every active background job
-  const activeIds = useMemo(
-    () =>
-      projects
-        .filter((p) => p.status !== "READY" && p.status !== "FAILED")
-        .map((p) => p.id),
+  const activeProjects = useMemo(
+    () => projects.filter((p) => p.status !== "READY" && p.status !== "FAILED"),
     [projects]
   );
 
   useEffect(() => {
-    if (activeIds.length === 0) return;
+    if (activeProjects.length === 0) return;
 
     const interval = setInterval(async () => {
       const updates = await Promise.all(
-        activeIds.map(async (id) => {
+        activeProjects.map(async (proj) => {
           try {
-            const res = await fetch(`/api/projects/${id}/status`, { cache: "no-store" });
+            const qs = new URLSearchParams({
+              title: proj.title,
+              createdAt: proj.createdAt,
+              aspectRatio: proj.aspectRatio,
+              sourceType: proj.sourceType,
+              presetStyle: proj.presetStyle,
+            });
+            const res = await fetch(`/api/projects/${proj.id}/status?${qs.toString()}`, {
+              cache: "no-store",
+            });
             if (!res.ok) return null;
             return await res.json();
           } catch {
@@ -145,10 +151,10 @@ export default function DashboardPage() {
           variant: "success",
         });
       }
-    }, 1200);
+    }, 1000);
 
     return () => clearInterval(interval);
-  }, [activeIds, toast]);
+  }, [activeProjects, toast]);
 
   const handleQuickUrl = async (e: React.FormEvent) => {
     e.preventDefault();
