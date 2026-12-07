@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Gamepad2,
+  Mic,
   Music2,
   Pause,
   Play,
@@ -14,7 +15,7 @@ import {
   VolumeX,
   Youtube,
 } from "lucide-react";
-import { GAMEPLAY_LIBRARY, MUSIC_LIBRARY } from "@/lib/constants";
+import { DUBBING_VOICE_PRESETS, GAMEPLAY_LIBRARY, LANGUAGES, MUSIC_LIBRARY } from "@/lib/constants";
 import { cn, extractYouTubeVideoId, formatTimecode } from "@/lib/utils";
 import type { AspectRatio, BrandKitRecord, ClipRecord, TranscriptWord } from "@/types";
 
@@ -101,11 +102,14 @@ export function ClipPreviewPlayer({
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const gameplayRef = useRef<HTMLVideoElement>(null);
+  const dubAudioRef = useRef<HTMLAudioElement>(null);
   const ytContainerRef = useRef<HTMLDivElement>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const oscRef = useRef<OscillatorNode | null>(null);
+  const lastSpokenSegRef = useRef<number>(-1);
+  const baseStartRef = useRef<number>(clip.startSeconds);
 
   const youtubeId = useMemo(() => extractYouTubeVideoId(sourceUrl), [sourceUrl]);
   const [ytReady, setYtReady] = useState(false);
@@ -225,7 +229,54 @@ export function ClipPreviewPlayer({
     return clip.transcriptWords || [];
   }, [clip.captionLanguage, clip.translatedWords, clip.transcriptWords]);
 
-  // Playback timer synced with YouTube Player or HTML5 video
+  // Active dubbing words (translated to dubbingLanguage if selected)
+  const dubbingWords: TranscriptWord[] = useMemo(() => {
+    const lang = clip.dubbingLanguage || clip.captionLanguage || "vi";
+    if (lang !== "en" && clip.translatedWords && clip.translatedWords[lang]?.length) {
+      return clip.translatedWords[lang];
+    }
+    return activeWords;
+  }, [clip.dubbingLanguage, clip.captionLanguage, clip.translatedWords, activeWords]);
+
+  // Group dubbing words into natural spoken sentences (~11 words each) with exact start timestamps
+  const dubbingSegments = useMemo(() => {
+    const segs: Array<{ index: number; start: number; end: number; text: string }> = [];
+    let buf: TranscriptWord[] = [];
+    for (let i = 0; i < dubbingWords.length; i++) {
+      const w = dubbingWords[i];
+      buf.push(w);
+      const next = dubbingWords[i + 1];
+      const hasPause = next && next.start - w.end > 0.45;
+      const endsPunct = /[.!?。！？]$/.test(w.word);
+      if (buf.length >= 11 || endsPunct || hasPause || !next) {
+        segs.push({
+          index: segs.length,
+          start: buf[0].start,
+          end: buf[buf.length - 1].end,
+          text: buf.map((x) => x.word).join(" "),
+        });
+        buf = [];
+      }
+    }
+    return segs;
+  }, [dubbingWords]);
+
+  // Helper to resolve actual YouTube start timestamp safely
+  const getSafeYtBaseStart = () => {
+    if (ytPlayerRef.current && ytReady) {
+      try {
+        const dur = ytPlayerRef.current.getDuration?.() || 0;
+        if (dur > 10 && clip.startSeconds >= dur - 6) {
+          return clip.startSeconds % Math.max(10, dur - 10);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return Math.max(0, clip.startSeconds);
+  };
+
+  // Playback timer tightly synced to REAL YouTube Player currentTime (exact caption sync!)
   useEffect(() => {
     if (!playing) return;
     let rafId = 0;
@@ -234,45 +285,153 @@ export function ClipPreviewPlayer({
     const tick = (now: number) => {
       const delta = (now - lastTs) / 1000;
       lastTs = now;
-      const next = currentTime + delta;
-      if (next >= trimEndOffset) {
-        onTimeChange(trimStartOffset);
-        if (youtubeId && ytPlayerRef.current && ytReady) {
-          try {
-            const dur = ytPlayerRef.current.getDuration?.() || 0;
-            const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
-            ytPlayerRef.current.seekTo(baseStart + trimStartOffset, true);
-          } catch {
-            // ignore
+
+      // Read exact clock directly from YouTube player when actively playing
+      if (youtubeId && ytPlayerRef.current && ytReady) {
+        try {
+          const state = ytPlayerRef.current.getPlayerState?.();
+          if (state === 1) {
+            const baseStart = getSafeYtBaseStart();
+            baseStartRef.current = baseStart;
+            const ytRel = ytPlayerRef.current.getCurrentTime() - baseStart;
+            if (ytRel >= trimEndOffset) {
+              lastSpokenSegRef.current = -1;
+              if (typeof window !== "undefined" && window.speechSynthesis) {
+                window.speechSynthesis.cancel();
+              }
+              ytPlayerRef.current.seekTo(baseStart + trimStartOffset, true);
+              onTimeChange(trimStartOffset);
+            } else if (ytRel >= -0.3) {
+              onTimeChange(Math.max(0, Number(ytRel.toFixed(2))));
+            }
           }
+        } catch {
+          // ignore
         }
       } else {
-        onTimeChange(next);
+        const next = currentTime + delta;
+        if (next >= trimEndOffset) {
+          lastSpokenSegRef.current = -1;
+          if (typeof window !== "undefined" && window.speechSynthesis) {
+            window.speechSynthesis.cancel();
+          }
+          onTimeChange(trimStartOffset);
+        } else {
+          onTimeChange(next);
+        }
       }
+
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, currentTime, trimStartOffset, trimEndOffset, onTimeChange, youtubeId, ytReady, clip.startSeconds]);
 
-  // Sync mute state to YouTube Player and HTML5 <video>
+  // Sync mute & original voice ducking volume when AI Dubbing is active
   useEffect(() => {
+    const origVol = clip.dubbingEnabled
+      ? Math.max(0, Math.min(1, clip.dubbingOriginalVolume ?? 0.12))
+      : 1;
+
     if (ytPlayerRef.current && ytReady) {
       try {
-        if (muted) ytPlayerRef.current.mute();
-        else {
+        if (muted || (clip.dubbingEnabled && origVol === 0)) {
+          ytPlayerRef.current.mute();
+        } else {
           ytPlayerRef.current.unMute();
-          ytPlayerRef.current.setVolume(100);
+          ytPlayerRef.current.setVolume(Math.round(origVol * 100));
         }
       } catch {
         // ignore
       }
     }
     if (videoRef.current) {
-      videoRef.current.muted = muted;
+      videoRef.current.muted = muted || (Boolean(clip.dubbingEnabled) && origVol === 0);
+      videoRef.current.volume = origVol;
     }
-  }, [muted, ytReady]);
+  }, [muted, ytReady, clip.dubbingEnabled, clip.dubbingOriginalVolume]);
+
+  // Cancel browser speech synthesis cleanly on pause / disable / clip change / unmount
+  useEffect(() => {
+    if (!playing || !clip.dubbingEnabled || muted) {
+      lastSpokenSegRef.current = -1;
+      if (typeof window !== "undefined" && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+      if (dubAudioRef.current) {
+        dubAudioRef.current.pause();
+      }
+    }
+    return () => {
+      if (typeof window !== "undefined" && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, [playing, clip.dubbingEnabled, clip.id, muted]);
+
+  // Real-time AI Dubbing Engine (OpenAI TTS <audio> OR synced Browser Neural SpeechSynthesis)
+  useEffect(() => {
+    if (!playing || !clip.dubbingEnabled || muted) return;
+
+    // Mode A: Server-generated OpenAI TTS audio track
+    if (clip.dubbingAudioUrl && dubAudioRef.current) {
+      const audio = dubAudioRef.current;
+      if (Math.abs(audio.currentTime - currentTime) > 0.65) {
+        audio.currentTime = Math.max(0, currentTime);
+      }
+      if (audio.paused) {
+        audio.play().catch(() => {});
+      }
+      return;
+    }
+
+    // Mode B: Instant Browser Neural SpeechSynthesis synced per segment
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const seg = dubbingSegments.find(
+      (s) => currentTime >= s.start - 0.08 && currentTime <= s.end + 0.35
+    );
+    if (!seg || seg.index === lastSpokenSegRef.current) return;
+
+    lastSpokenSegRef.current = seg.index;
+    const synth = window.speechSynthesis;
+    synth.cancel();
+
+    const utter = new SpeechSynthesisUtterance(seg.text);
+    const langMeta =
+      LANGUAGES.find((l) => l.code === (clip.dubbingLanguage || "vi")) || LANGUAGES[0];
+    utter.lang = langMeta.bcp47;
+    const preset = DUBBING_VOICE_PRESETS.find((v) => v.id === clip.dubbingVoice);
+    utter.rate = clip.dubbingSpeed ?? 1.05;
+    utter.pitch = clip.dubbingPitch ?? preset?.pitch ?? 1.0;
+
+    const voices = synth.getVoices();
+    const matchedVoice =
+      voices.find((v) => v.name === clip.dubbingVoice) ||
+      voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith(langMeta.code.toLowerCase()) &&
+          /natural|neural|google|online/i.test(v.name)
+      ) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(langMeta.code.toLowerCase()));
+    if (matchedVoice) {
+      utter.voice = matchedVoice;
+    }
+
+    synth.speak(utter);
+  }, [
+    playing,
+    muted,
+    currentTime,
+    clip.dubbingEnabled,
+    clip.dubbingAudioUrl,
+    clip.dubbingLanguage,
+    clip.dubbingVoice,
+    clip.dubbingSpeed,
+    clip.dubbingPitch,
+    dubbingSegments,
+  ]);
 
   // Sync play/pause to HTML5 videos (local uploads + gameplay split-screen)
   useEffect(() => {
@@ -367,14 +526,17 @@ export function ClipPreviewPlayer({
     if (youtubeId && ytPlayerRef.current && ytReady) {
       try {
         if (willPlay) {
-          const dur = ytPlayerRef.current.getDuration?.() || 0;
-          const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
-          if (!muted) {
-            ytPlayerRef.current.unMute();
-            ytPlayerRef.current.setVolume(100);
-          } else {
+          const baseStart = getSafeYtBaseStart();
+          const origVol = clip.dubbingEnabled
+            ? Math.max(0, Math.min(1, clip.dubbingOriginalVolume ?? 0.12))
+            : 1;
+          if (muted || (clip.dubbingEnabled && origVol === 0)) {
             ytPlayerRef.current.mute();
+          } else {
+            ytPlayerRef.current.unMute();
+            ytPlayerRef.current.setVolume(Math.round(origVol * 100));
           }
+          lastSpokenSegRef.current = -1;
           ytPlayerRef.current.seekTo(baseStart + currentTime, true);
           ytPlayerRef.current.playVideo();
         } else {
@@ -390,11 +552,14 @@ export function ClipPreviewPlayer({
 
   const seekTo = (sec: number) => {
     const clamped = Math.max(trimStartOffset, Math.min(trimEndOffset, sec));
+    lastSpokenSegRef.current = -1;
+    if (typeof window !== "undefined" && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
     onTimeChange(clamped);
     if (youtubeId && ytPlayerRef.current && ytReady) {
       try {
-        const dur = ytPlayerRef.current.getDuration?.() || 0;
-        const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
+        const baseStart = getSafeYtBaseStart();
         ytPlayerRef.current.seekTo(baseStart + clamped, true);
       } catch {
         // ignore
@@ -904,10 +1069,19 @@ export function ClipPreviewPlayer({
             {youtubeId && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-500/10 text-red-600 dark:text-red-400 text-[10px] font-bold">
                 <Youtube className="w-3 h-3" />
-                Live YT Audio
+                Live YT
+              </span>
+            )}
+            {clip.dubbingEnabled && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#3782F7]/15 text-[#3782F7] text-[10px] font-bold uppercase">
+                <Mic className="w-3 h-3" />
+                Dub {(clip.dubbingLanguage || "vi").toUpperCase()}
               </span>
             )}
           </div>
+          {clip.dubbingAudioUrl && (
+            <audio ref={dubAudioRef} src={clip.dubbingAudioUrl} preload="auto" className="hidden" />
+          )}
 
           <div className="flex items-center gap-2 text-[11px]">
             {selectedMusic.id !== "none" ? (

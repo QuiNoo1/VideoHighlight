@@ -29,6 +29,11 @@ export async function POST(request: Request) {
       "bgMusicTrack",
       "bgMusicVolume",
       "autoDucking",
+      "dubbingEnabled",
+      "dubbingLanguage",
+      "dubbingVoice",
+      "dubbingSpeed",
+      "dubbingOriginalVolume",
       "brandKitEnabled",
     ]);
 

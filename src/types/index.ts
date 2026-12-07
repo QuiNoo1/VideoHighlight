@@ -97,6 +97,13 @@ export interface ClipRecord {
   bgMusicTrack: string;
   bgMusicVolume: number;
   autoDucking: boolean;
+  dubbingEnabled?: boolean;
+  dubbingLanguage?: string;
+  dubbingVoice?: string;
+  dubbingSpeed?: number;
+  dubbingPitch?: number;
+  dubbingOriginalVolume?: number;
+  dubbingAudioUrl?: string | null;
   brandKitEnabled: boolean;
   brandKitId: string | null;
   createdAt: string;

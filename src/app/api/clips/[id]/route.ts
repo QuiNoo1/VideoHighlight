@@ -24,6 +24,13 @@ const EDITABLE_KEYS: (keyof ClipRecord)[] = [
   "bgMusicTrack",
   "bgMusicVolume",
   "autoDucking",
+  "dubbingEnabled",
+  "dubbingLanguage",
+  "dubbingVoice",
+  "dubbingSpeed",
+  "dubbingPitch",
+  "dubbingOriginalVolume",
+  "dubbingAudioUrl",
   "brandKitEnabled",
 ];
 

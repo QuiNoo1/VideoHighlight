@@ -169,6 +169,15 @@ model Clip {
   bgMusicVolume         Float           @default(0.25)
   autoDucking           Boolean         @default(true)
 
+  // AI Voice Dubbing
+  dubbingEnabled        Boolean         @default(false)
+  dubbingLanguage       String          @default("vi")
+  dubbingVoice          String          @default("nova")
+  dubbingSpeed          Float           @default(1.05)
+  dubbingPitch          Float           @default(1.0)
+  dubbingOriginalVolume Float           @default(0.12)
+  dubbingAudioUrl       String?
+
   // Brand Kit
   brandKitEnabled       Boolean         @default(true)
   brandKitId            String?

@@ -15,13 +15,16 @@ import {
   Languages,
   Layers,
   Loader2,
+  Mic,
   Music2,
   Palette,
+  RefreshCw,
   ScanFace,
   Sparkles,
   Square,
   Subtitles,
   Type,
+  Volume2,
   Wand2,
   ZoomIn,
 } from "lucide-react";
@@ -31,6 +34,7 @@ import { useToast } from "@/components/providers";
 import { Badge, Button, Modal, Skeleton, Switch } from "@/components/ui/primitives";
 import {
   CAPTION_TEMPLATES,
+  DUBBING_VOICE_PRESETS,
   GAMEPLAY_LIBRARY,
   LANGUAGES,
   MUSIC_LIBRARY,
@@ -38,7 +42,7 @@ import {
 import { cn, formatDuration, scoreColor } from "@/lib/utils";
 import type { BrandKitRecord, ClipRecord, ProjectRecord } from "@/types";
 
-type RightTab = "captions" | "hook" | "layout" | "audio" | "brand";
+type RightTab = "captions" | "dubbing" | "hook" | "layout" | "audio" | "brand";
 
 interface ExportResult {
   exportedUrl: string;
@@ -79,6 +83,24 @@ function ProjectEditorContent() {
   // AI action states
   const [regeneratingHook, setRegeneratingHook] = useState(false);
   const [translating, setTranslating] = useState(false);
+  const [syncingTranscript, setSyncingTranscript] = useState(false);
+  const [generatingDub, setGeneratingDub] = useState(false);
+  const [browserVoices, setBrowserVoices] = useState<Array<{ name: string; lang: string }>>([]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const loadVoices = () => {
+      const list = window.speechSynthesis
+        .getVoices()
+        .map((v) => ({ name: v.name, lang: v.lang }));
+      if (list.length > 0) setBrowserVoices(list);
+    };
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+    return () => {
+      window.speechSynthesis.onvoiceschanged = null;
+    };
+  }, []);
 
   // Export & Schedule Modals
   const [exporting, setExporting] = useState(false);
@@ -224,6 +246,121 @@ function ProjectEditorContent() {
     } finally {
       setTranslating(false);
     }
+  };
+
+  const handleSyncRealTranscript = async () => {
+    if (!activeClip) return;
+    setSyncingTranscript(true);
+    try {
+      const resolvedSourceUrl =
+        project?.sourceUrl ||
+        (ytQueryParam ? `https://www.youtube.com/watch?v=${ytQueryParam}` : undefined);
+      const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "sync_youtube_transcript",
+          sourceUrl: resolvedSourceUrl,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Sync failed");
+      if (data.clip) {
+        setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
+        setCurrentTime(0);
+      }
+      toast({
+        title: `Synced ${data.wordCount || 0} real words from YouTube!`,
+        description: "Word-by-word timestamps are now locked to the real audio track.",
+        variant: "success",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not sync YouTube transcript",
+        description: err instanceof Error ? err.message : "Try another YouTube video with captions",
+        variant: "error",
+      });
+    } finally {
+      setSyncingTranscript(false);
+    }
+  };
+
+  const handleGenerateDubbing = async (overrideLang?: string) => {
+    if (!activeClip) return;
+    const targetLanguage = overrideLang || activeClip.dubbingLanguage || "vi";
+    setGeneratingDub(true);
+    try {
+      const res = await fetch(`/api/clips/${activeClip.id}/dub`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetLanguage,
+          voice: activeClip.dubbingVoice || "nova",
+          speed: activeClip.dubbingSpeed ?? 1.05,
+          pitch: activeClip.dubbingPitch ?? 1.0,
+          originalVolume: activeClip.dubbingOriginalVolume ?? 0.12,
+          syncCaptions: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Dubbing failed");
+      if (data.clip) {
+        setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
+      }
+      const langName = LANGUAGES.find((l) => l.code === targetLanguage)?.label || targetLanguage;
+      toast({
+        title: `AI Voice Dubbing Ready (${langName})!`,
+        description:
+          data.engine === "openai-tts"
+            ? "Generated studio MP3 voice track via OpenAI TTS. Hit Play to listen!"
+            : "Translated real transcript & armed Neural Voice Dubbing. Hit Play to hear it live!",
+        variant: "success",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not generate dubbing",
+        description: err instanceof Error ? err.message : "Try again",
+        variant: "error",
+      });
+    } finally {
+      setGeneratingDub(false);
+    }
+  };
+
+  const handlePreviewDubVoice = () => {
+    if (!activeClip || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const langCode = activeClip.dubbingLanguage || "vi";
+    const langMeta = LANGUAGES.find((l) => l.code === langCode) || LANGUAGES[0];
+    const sourceWords =
+      langCode !== "en" && activeClip.translatedWords?.[langCode]?.length
+        ? activeClip.translatedWords[langCode]
+        : activeClip.transcriptWords;
+    const sampleText = sourceWords
+      .slice(0, 14)
+      .map((w) => w.word)
+      .join(" ");
+
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utter = new SpeechSynthesisUtterance(
+      sampleText || "Xin chào, đây là giọng lồng tiếng AI trên Ssemble."
+    );
+    utter.lang = langMeta.bcp47;
+    const preset = DUBBING_VOICE_PRESETS.find((v) => v.id === activeClip.dubbingVoice);
+    utter.rate = activeClip.dubbingSpeed ?? 1.05;
+    utter.pitch = activeClip.dubbingPitch ?? preset?.pitch ?? 1.0;
+
+    const voices = synth.getVoices();
+    const matched =
+      voices.find((v) => v.name === activeClip.dubbingVoice) ||
+      voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith(langCode.toLowerCase()) &&
+          /natural|neural|google|online/i.test(v.name)
+      ) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.toLowerCase()));
+    if (matched) utter.voice = matched;
+    synth.speak(utter);
   };
 
   const handleApplyBatchStyle = async () => {
@@ -557,10 +694,11 @@ function ProjectEditorContent() {
         {/* RIGHT PANEL: Speed Editing Controls */}
         <aside className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-border bg-card/50 flex flex-col min-h-0">
           {/* Tab Bar */}
-          <div className="grid grid-cols-5 border-b border-border bg-card p-1.5 gap-1">
+          <div className="grid grid-cols-6 border-b border-border bg-card p-1.5 gap-1">
             {(
               [
                 { id: "captions", label: "Captions", icon: Subtitles },
+                { id: "dubbing", label: "Dubbing", icon: Mic },
                 { id: "hook", label: "Hook", icon: Type },
                 { id: "layout", label: "Layout", icon: ScanFace },
                 { id: "audio", label: "Audio", icon: Music2 },
@@ -573,9 +711,9 @@ function ProjectEditorContent() {
                   key={tab.id}
                   onClick={() => setRightTab(tab.id)}
                   className={cn(
-                    "flex flex-col items-center justify-center gap-1 py-2 rounded-xl text-[11px] font-semibold transition-all",
+                    "flex flex-col items-center justify-center gap-1 py-2 rounded-xl text-[10px] font-semibold transition-all",
                     rightTab === tab.id
-                      ? "bg-violet-600 text-white shadow"
+                      ? "bg-[#3782F7] text-white shadow"
                       : "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
                   )}
                 >
@@ -660,13 +798,22 @@ function ProjectEditorContent() {
 
                 {/* Interactive Word-by-Word Transcript Editor */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Transcript (Click any word to fix typo)
+                      Transcript (Click word to edit)
                     </h3>
-                    <span className="text-[10px] text-muted-foreground">
-                      {displayWords.length} words
-                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSyncRealTranscript}
+                      disabled={syncingTranscript}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#3782F7]/12 text-[#3782F7] hover:bg-[#3782F7]/20 text-[10px] font-bold transition-colors disabled:opacity-50"
+                      title="Fetch exact word-level timestamps directly from YouTube"
+                    >
+                      <RefreshCw
+                        className={cn("w-3 h-3", syncingTranscript && "animate-spin")}
+                      />
+                      Sync Real YT
+                    </button>
                   </div>
                   <div className="rounded-xl border border-border bg-background p-3.5 flex flex-wrap gap-1.5 leading-relaxed">
                     {displayWords.map((w) => {
@@ -714,6 +861,217 @@ function ProjectEditorContent() {
                   </div>
                 </div>
               </>
+            )}
+
+            {/* 1B. AI VOICE DUBBING TAB (LỒNG TIẾNG) */}
+            {rightTab === "dubbing" && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-[#3782F7]/30 bg-[#3782F7]/8 p-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <Mic className="w-4 h-4 text-[#3782F7] mt-0.5 shrink-0" />
+                    <div>
+                      <p className="text-sm font-bold text-foreground">
+                        AI Voice Dubbing (Lồng tiếng)
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Tự động dịch &amp; đọc lồng tiếng khớp theo nhịp nói của clip
+                      </p>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(activeClip.dubbingEnabled)}
+                    onCheckedChange={(val) => {
+                      if (val && !activeClip.dubbingLanguage) {
+                        handleGenerateDubbing("vi");
+                      } else {
+                        persistClipPatch(activeClip.id, { dubbingEnabled: val });
+                      }
+                    }}
+                  />
+                </div>
+
+                {/* Dubbing Language */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2.5">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                    Ngôn ngữ lồng tiếng (Target Language)
+                  </label>
+                  <select
+                    value={activeClip.dubbingLanguage || "vi"}
+                    onChange={(e) => {
+                      const nextLang = e.target.value;
+                      persistClipPatch(activeClip.id, { dubbingLanguage: nextLang });
+                    }}
+                    className="w-full h-10 px-3 rounded-xl border border-input bg-card text-xs font-semibold text-foreground"
+                  >
+                    {LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.flag} {l.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <Button
+                    size="sm"
+                    className="w-full"
+                    disabled={generatingDub}
+                    onClick={() => handleGenerateDubbing(activeClip.dubbingLanguage || "vi")}
+                  >
+                    {generatingDub ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Đang dịch &amp; tạo giọng lồng tiếng...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Dịch &amp; Bật Lồng Tiếng Ngay
+                      </>
+                    )}
+                  </Button>
+                </div>
+
+                {/* Voice Selection */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Giọng đọc AI (Voice)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handlePreviewDubVoice}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#3782F7] hover:underline"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      Nghe thử giọng
+                    </button>
+                  </div>
+
+                  <select
+                    value={activeClip.dubbingVoice || "nova"}
+                    onChange={(e) =>
+                      persistClipPatch(activeClip.id, { dubbingVoice: e.target.value })
+                    }
+                    className="w-full h-10 px-3 rounded-xl border border-input bg-card text-xs font-medium text-foreground"
+                  >
+                    <optgroup label="AI Studio Presets">
+                      {DUBBING_VOICE_PRESETS.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {browserVoices.filter((v) =>
+                      v.lang
+                        .toLowerCase()
+                        .startsWith((activeClip.dubbingLanguage || "vi").toLowerCase())
+                    ).length > 0 && (
+                      <optgroup label="System / Browser Neural Voices">
+                        {browserVoices
+                          .filter((v) =>
+                            v.lang
+                              .toLowerCase()
+                              .startsWith((activeClip.dubbingLanguage || "vi").toLowerCase())
+                          )
+                          .slice(0, 12)
+                          .map((v) => (
+                            <option key={v.name} value={v.name}>
+                              {v.name} ({v.lang})
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
+
+                {/* Speed, Pitch, Original Voice Volume */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-3">
+                  <div>
+                    <div className="flex justify-between text-xs font-semibold mb-1">
+                      <span className="text-muted-foreground">Âm lượng tiếng gốc (Original Audio)</span>
+                      <span className="font-mono text-[#3782F7]">
+                        {Math.round((activeClip.dubbingOriginalVolume ?? 0.12) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={activeClip.dubbingOriginalVolume ?? 0.12}
+                      onChange={(e) =>
+                        persistClipPatch(activeClip.id, {
+                          dubbingOriginalVolume: parseFloat(e.target.value),
+                        })
+                      }
+                      className="w-full accent-[#3782F7]"
+                    />
+                    <p className="text-[10px] text-muted-foreground mt-0.5">
+                      Đặt 0% để tắt hẳn giọng gốc, hoặc 10–15% để giữ không khí nền.
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs font-semibold mb-1">
+                      <span className="text-muted-foreground">Tốc độ đọc (Speed)</span>
+                      <span className="font-mono text-[#3782F7]">
+                        {(activeClip.dubbingSpeed ?? 1.05).toFixed(2)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.8}
+                      max={1.4}
+                      step={0.05}
+                      value={activeClip.dubbingSpeed ?? 1.05}
+                      onChange={(e) =>
+                        persistClipPatch(activeClip.id, {
+                          dubbingSpeed: parseFloat(e.target.value),
+                        })
+                      }
+                      className="w-full accent-[#3782F7]"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs font-semibold mb-1">
+                      <span className="text-muted-foreground">Cao độ giọng (Pitch)</span>
+                      <span className="font-mono text-[#3782F7]">
+                        {(activeClip.dubbingPitch ?? 1.0).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.85}
+                      max={1.2}
+                      step={0.05}
+                      value={activeClip.dubbingPitch ?? 1.0}
+                      onChange={(e) =>
+                        persistClipPatch(activeClip.id, {
+                          dubbingPitch: parseFloat(e.target.value),
+                        })
+                      }
+                      className="w-full accent-[#3782F7]"
+                    />
+                  </div>
+                </div>
+
+                {/* Dubbing Script Preview */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Kịch bản lồng tiếng ({(activeClip.dubbingLanguage || "vi").toUpperCase()})
+                  </p>
+                  <p className="text-xs text-foreground/90 leading-relaxed max-h-32 overflow-y-auto">
+                    {(activeClip.dubbingLanguage &&
+                    activeClip.dubbingLanguage !== "en" &&
+                    activeClip.translatedWords?.[activeClip.dubbingLanguage]?.length
+                      ? activeClip.translatedWords[activeClip.dubbingLanguage]
+                      : activeClip.transcriptWords
+                    )
+                      .map((w) => w.word)
+                      .join(" ")}
+                  </p>
+                </div>
+              </div>
             )}
 
             {/* 2. HOOK TITLE & CTA TAB */}

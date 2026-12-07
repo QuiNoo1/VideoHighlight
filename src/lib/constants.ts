@@ -39,18 +39,26 @@ export const CAPTION_TEMPLATES: {
 ];
 
 export const LANGUAGES = [
-  { code: "en", label: "English (US)", flag: "🇺🇸" },
-  { code: "es", label: "Spanish", flag: "🇪🇸" },
-  { code: "fr", label: "French", flag: "🇫🇷" },
-  { code: "de", label: "German", flag: "🇩🇪" },
-  { code: "pt", label: "Portuguese", flag: "🇧🇷" },
-  { code: "ja", label: "Japanese", flag: "🇯🇵" },
-  { code: "ko", label: "Korean", flag: "🇰🇷" },
-  { code: "vi", label: "Vietnamese", flag: "🇻🇳" },
-  { code: "zh", label: "Chinese (Mandarin)", flag: "🇨🇳" },
-  { code: "hi", label: "Hindi", flag: "🇮🇳" },
-  { code: "ar", label: "Arabic", flag: "🇸🇦" },
-  { code: "it", label: "Italian", flag: "🇮🇹" },
+  { code: "en", bcp47: "en-US", label: "English (US)", flag: "🇺🇸" },
+  { code: "vi", bcp47: "vi-VN", label: "Tiếng Việt", flag: "🇻🇳" },
+  { code: "es", bcp47: "es-ES", label: "Spanish", flag: "🇪🇸" },
+  { code: "fr", bcp47: "fr-FR", label: "French", flag: "🇫🇷" },
+  { code: "de", bcp47: "de-DE", label: "German", flag: "🇩🇪" },
+  { code: "pt", bcp47: "pt-BR", label: "Portuguese", flag: "🇧🇷" },
+  { code: "ja", bcp47: "ja-JP", label: "Japanese", flag: "🇯🇵" },
+  { code: "ko", bcp47: "ko-KR", label: "Korean", flag: "🇰🇷" },
+  { code: "zh", bcp47: "zh-CN", label: "Chinese (Mandarin)", flag: "🇨🇳" },
+  { code: "hi", bcp47: "hi-IN", label: "Hindi", flag: "🇮🇳" },
+  { code: "ar", bcp47: "ar-SA", label: "Arabic", flag: "🇸🇦" },
+  { code: "it", bcp47: "it-IT", label: "Italian", flag: "🇮🇹" },
+];
+
+export const DUBBING_VOICE_PRESETS = [
+  { id: "nova", name: "Nova (Female · Clear Studio)", pitch: 1.04, preferGender: "female" },
+  { id: "onyx", name: "Onyx (Male · Deep Narrator)", pitch: 0.9, preferGender: "male" },
+  { id: "alloy", name: "Alloy (Neutral · Balanced)", pitch: 1.0, preferGender: "neutral" },
+  { id: "shimmer", name: "Shimmer (Female · Energetic)", pitch: 1.1, preferGender: "female" },
+  { id: "echo", name: "Echo (Male · Podcast Host)", pitch: 0.95, preferGender: "male" },
 ];
 
 export const GAMEPLAY_LIBRARY = [
