@@ -15,9 +15,9 @@ const jakarta = Plus_Jakarta_Sans({
 });
 
 export const metadata: Metadata = {
-  title: "Ssemble AI — No Timeline. Long Video In, Viral Clips Out.",
+  title: "Ssemble — AI Clip Maker: YouTube to Shorts, Reels & TikTok",
   description:
-    "AI-powered video clipping, word-by-word animated captioning, active speaker reframing, and social scheduling for TikTok, YouTube Shorts, Reels, and X.",
+    "AI auto-clips, captions, and posts your videos to TikTok, YouTube, Instagram & X. Reassemble long videos into viral shorts automatically.",
 };
 
 export default function RootLayout({
@@ -26,7 +26,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark" suppressHydrationWarning>
+    <html lang="en" className="light" suppressHydrationWarning>
       <body className={`${inter.variable} ${jakarta.variable} font-sans min-h-screen`}>
         <AppProviders>{children}</AppProviders>
       </body>

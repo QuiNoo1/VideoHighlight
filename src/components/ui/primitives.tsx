@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import { X } from "lucide-react";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: "primary" | "secondary" | "outline" | "ghost" | "destructive";
+  variant?: "primary" | "brand" | "secondary" | "outline" | "ghost" | "destructive";
   size?: "sm" | "md" | "lg" | "icon";
 }
 
@@ -17,16 +17,18 @@ export function Button({
 }: ButtonProps) {
   const variants = {
     primary:
-      "bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white shadow-lg shadow-violet-600/20 border border-violet-500/30",
+      "bg-gradient-to-r from-[#2e90fa] to-[#c7bbfd] hover:from-[#2674e8] hover:to-[#b8a9f5] text-white shadow-md shadow-[#2e90fa]/20",
+    brand:
+      "bg-[#3782F7] hover:bg-[#256ef0] text-white shadow-[0px_-1px_0px_0px_#FFFFFF60_inset,0px_1px_0px_0px_#FFFFFF60_inset]",
     secondary: "bg-secondary hover:bg-secondary/80 text-secondary-foreground border border-border",
-    outline: "bg-transparent hover:bg-secondary/70 text-foreground border border-border",
-    ghost: "bg-transparent hover:bg-secondary/70 text-muted-foreground hover:text-foreground",
+    outline: "bg-background hover:bg-muted text-foreground border border-border",
+    ghost: "bg-transparent hover:bg-muted text-muted-foreground hover:text-foreground",
     destructive: "bg-rose-600 hover:bg-rose-500 text-white shadow-sm",
   };
   const sizes = {
-    sm: "h-8 px-3 text-xs rounded-lg gap-1.5",
+    sm: "h-8 px-3.5 text-xs rounded-lg gap-1.5",
     md: "h-10 px-4 text-sm rounded-xl gap-2",
-    lg: "h-12 px-6 text-base rounded-xl gap-2",
+    lg: "h-12 px-6 text-base rounded-2xl gap-2",
     icon: "h-9 w-9 rounded-lg justify-center",
   };
 
@@ -53,7 +55,7 @@ export function Badge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border border-border bg-secondary/70 text-foreground",
+        "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border border-border bg-muted text-foreground",
         className
       )}
     >
@@ -80,7 +82,7 @@ export function Switch({
       onClick={() => onCheckedChange(!checked)}
       className={cn(
         "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none disabled:opacity-50",
-        checked ? "bg-violet-600" : "bg-secondary"
+        checked ? "bg-[#3782F7]" : "bg-muted-foreground/30"
       )}
     >
       <span
@@ -110,21 +112,21 @@ export function Modal({
 }) {
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-sm">
       <div
         className={cn(
-          "w-full rounded-2xl border border-border bg-card shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150",
+          "w-full rounded-3xl border border-border bg-card shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150",
           maxWidth
         )}
       >
         <div className="flex items-start justify-between px-6 py-4 border-b border-border">
           <div>
-            <h2 className="text-lg font-display font-bold text-foreground">{title}</h2>
+            <h2 className="text-lg font-bold text-foreground">{title}</h2>
             {subtitle && <p className="text-xs text-muted-foreground mt-0.5">{subtitle}</p>}
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+            className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
             aria-label="Close modal"
           >
             <X className="w-4 h-4" />
@@ -137,5 +139,5 @@ export function Modal({
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-xl bg-secondary/80", className)} />;
+  return <div className={cn("animate-pulse rounded-2xl bg-muted", className)} />;
 }

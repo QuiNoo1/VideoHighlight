@@ -12,7 +12,7 @@ interface ThemeContextValue {
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: "dark",
+  theme: "light",
   toggleTheme: () => {},
 });
 
@@ -42,17 +42,15 @@ export function useToast() {
 }
 
 export function AppProviders({ children }: { children: React.ReactNode }) {
-  const [theme, setTheme] = useState<Theme>("dark");
+  const [theme, setTheme] = useState<Theme>("light");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ssemble-theme") as Theme | null;
-    if (saved === "light" || saved === "dark") {
-      setTheme(saved);
-      document.documentElement.classList.toggle("dark", saved === "dark");
-    } else {
-      document.documentElement.classList.add("dark");
-    }
+    const initial: Theme = saved === "dark" ? "dark" : "light";
+    setTheme(initial);
+    document.documentElement.classList.toggle("dark", initial === "dark");
+    document.documentElement.classList.toggle("light", initial === "light");
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -60,6 +58,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       const next = prev === "dark" ? "light" : "dark";
       window.localStorage.setItem("ssemble-theme", next);
       document.documentElement.classList.toggle("dark", next === "dark");
+      document.documentElement.classList.toggle("light", next === "light");
       return next;
     });
   }, []);
@@ -97,16 +96,16 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
                 initial={{ opacity: 0, y: 18, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 12, scale: 0.96 }}
-                className="pointer-events-auto rounded-xl border border-border bg-card/95 backdrop-blur-xl shadow-2xl p-3.5 flex items-start gap-3"
+                className="pointer-events-auto rounded-2xl border border-border bg-card/95 backdrop-blur-xl shadow-2xl p-3.5 flex items-start gap-3"
               >
                 {t.variant === "success" && (
-                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
                 )}
                 {t.variant === "error" && (
-                  <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                  <AlertCircle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
                 )}
                 {t.variant === "info" && (
-                  <Info className="w-5 h-5 text-violet-400 shrink-0 mt-0.5" />
+                  <Info className="w-5 h-5 text-[#3782F7] shrink-0 mt-0.5" />
                 )}
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-semibold text-foreground leading-tight">{t.title}</p>

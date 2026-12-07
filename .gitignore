@@ -5,3 +5,4 @@ public/exports/
 .env
 .env.local
 *.log
+*.tsbuildinfo
