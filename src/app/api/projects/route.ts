@@ -4,8 +4,33 @@ import { NextResponse } from "next/server";
 import { getSystemCapabilities } from "@/lib/env";
 import { advanceAllActiveProjects, enqueueProjectProcessing } from "@/lib/queue";
 import { getDb, mutateDb, DATA_DIR } from "@/lib/store";
-import { extractVideoTitleFromUrl, uid } from "@/lib/utils";
+import { extractVideoTitleFromUrl, extractYouTubeVideoId, uid } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectRecord, ProjectSourceType } from "@/types";
+
+async function fetchYouTubeMetadata(url: string): Promise<{ title?: string; thumbnailUrl?: string }> {
+  const ytId = extractYouTubeVideoId(url);
+  if (!ytId) return {};
+  const fallbackThumb = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}&format=json`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        title: typeof data.title === "string" ? data.title : undefined,
+        thumbnailUrl: typeof data.thumbnail_url === "string" ? data.thumbnail_url : fallbackThumb,
+      };
+    }
+  } catch {
+    // Fallback to direct YouTube thumbnail URL
+  }
+  return { thumbnailUrl: fallbackThumb };
+}
 
 export async function GET() {
   await advanceAllActiveProjects();
@@ -98,6 +123,15 @@ export async function POST(request: Request) {
       captionLanguage = body.captionLanguage || "en";
       presetStyle = (body.presetStyle as CaptionTemplate) || "BOLD";
       thumbnailUrl = sourceType === "UPLOAD" ? "/media/thumb-upload.svg" : "/media/thumb-podcast.svg";
+    }
+
+    // Fetch real YouTube title & thumbnail when a YouTube URL is provided
+    if (sourceUrl && extractYouTubeVideoId(sourceUrl)) {
+      const ytMeta = await fetchYouTubeMetadata(sourceUrl);
+      if (ytMeta.thumbnailUrl) thumbnailUrl = ytMeta.thumbnailUrl;
+      if (ytMeta.title && title.startsWith("YouTube Video (")) {
+        title = ytMeta.title;
+      }
     }
 
     const db = getDb();

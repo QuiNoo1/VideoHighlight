@@ -3,10 +3,15 @@ import { advanceProjectPipelineIfNeeded } from "@/lib/queue";
 import { getDb, mutateDb } from "@/lib/store";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
+  const { searchParams } = new URL(request.url);
+  const ytParam = searchParams.get("v");
+  const titleParam = searchParams.get("title");
+  const sourceUrlFromQuery = ytParam ? `https://www.youtube.com/watch?v=${ytParam}` : null;
+
   if (!getDb().projects.some((p) => p.id === id) && id.startsWith("proj_")) {
     // Re-hydrate seamlessly if Vercel serverless routes /project/[id] to a cold container
     mutateDb((db) => {
@@ -15,11 +20,13 @@ export async function GET(
       db.projects.unshift({
         id,
         userId: db.user.id,
-        title: "AI Viral Video Project",
+        title: titleParam || (ytParam ? `YouTube Video (${ytParam})` : "AI Viral Video Project"),
         sourceType: "YOUTUBE",
-        sourceUrl: null,
+        sourceUrl: sourceUrlFromQuery,
         videoUrl: "/media/demo-podcast.mp4",
-        thumbnailUrl: "/media/thumb-podcast.svg",
+        thumbnailUrl: ytParam
+          ? `https://i.ytimg.com/vi/${ytParam}/hqdefault.jpg`
+          : "/media/thumb-podcast.svg",
         durationSeconds: 720,
         aspectRatio: "9:16",
         sourceLanguage: "en",
@@ -34,6 +41,14 @@ export async function GET(
         createdAt: pastIso,
         updatedAt: pastIso,
       });
+    });
+  } else if (sourceUrlFromQuery) {
+    // Ensure sourceUrl is attached if container missed it earlier
+    mutateDb((db) => {
+      const existing = db.projects.find((p) => p.id === id);
+      if (existing && !existing.sourceUrl) {
+        existing.sourceUrl = sourceUrlFromQuery;
+      }
     });
   }
   await advanceProjectPipelineIfNeeded(id);

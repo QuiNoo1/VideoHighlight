@@ -21,7 +21,7 @@ import { AppShell } from "@/components/app-shell";
 import { NewProjectModal } from "@/components/new-project-modal";
 import { useToast } from "@/components/providers";
 import { Badge, Button, Skeleton } from "@/components/ui/primitives";
-import { cn, formatDuration, formatRelativeDate } from "@/lib/utils";
+import { cn, extractYouTubeVideoId, formatDuration, formatRelativeDate } from "@/lib/utils";
 import type { ProjectRecord, ProjectStatus, SystemCapabilities, UserRecord } from "@/types";
 
 const STATUS_META: Record<
@@ -113,6 +113,7 @@ export default function DashboardPage() {
               aspectRatio: proj.aspectRatio,
               sourceType: proj.sourceType,
               presetStyle: proj.presetStyle,
+              ...(proj.sourceUrl ? { sourceUrl: proj.sourceUrl } : {}),
             });
             const res = await fetch(`/api/projects/${proj.id}/status?${qs.toString()}`, {
               cache: "no-store",
@@ -362,6 +363,10 @@ export default function DashboardPage() {
             {filteredProjects.map((project) => {
               const meta = STATUS_META[project.status];
               const isReady = project.status === "READY";
+              const ytId = extractYouTubeVideoId(project.sourceUrl);
+              const editorHref = ytId
+                ? `/project/${project.id}?v=${encodeURIComponent(ytId)}&title=${encodeURIComponent(project.title)}`
+                : `/project/${project.id}`;
               return (
                 <div
                   key={project.id}
@@ -370,7 +375,7 @@ export default function DashboardPage() {
                   <div>
                     {/* Thumbnail */}
                     <div
-                      onClick={() => isReady && router.push(`/project/${project.id}`)}
+                      onClick={() => isReady && router.push(editorHref)}
                       className={cn(
                         "relative aspect-video bg-slate-950 overflow-hidden",
                         isReady && "cursor-pointer"
@@ -462,7 +467,7 @@ export default function DashboardPage() {
                   {/* Card Actions */}
                   <div className="px-4 py-3 border-t border-border/70 flex items-center justify-between gap-2 bg-secondary/20">
                     {isReady ? (
-                      <Link href={`/project/${project.id}`} className="flex-1">
+                      <Link href={editorHref} className="flex-1">
                         <Button size="sm" className="w-full">
                           <Sparkles className="w-3.5 h-3.5" />
                           Open Clip Editor

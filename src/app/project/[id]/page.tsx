@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
   Calendar,
@@ -49,9 +49,12 @@ interface ExportResult {
   resolution: string;
 }
 
-export default function ProjectEditorPage() {
+function ProjectEditorContent() {
   const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
   const projectId = params?.id;
+  const ytQueryParam = searchParams.get("v");
+  const titleQueryParam = searchParams.get("title");
   const { toast } = useToast();
 
   const [project, setProject] = useState<ProjectRecord | null>(null);
@@ -85,7 +88,11 @@ export default function ProjectEditorPage() {
   const loadProject = useCallback(async () => {
     if (!projectId) return;
     try {
-      const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
+      const qs = new URLSearchParams();
+      if (ytQueryParam) qs.set("v", ytQueryParam);
+      if (titleQueryParam) qs.set("title", titleQueryParam);
+      const queryStr = qs.toString() ? `?${qs.toString()}` : "";
+      const res = await fetch(`/api/projects/${projectId}${queryStr}`, { cache: "no-store" });
       if (!res.ok) throw new Error("Project not found");
       const data = await res.json();
       setProject(data.project);
@@ -102,7 +109,7 @@ export default function ProjectEditorPage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId, selectedClipId, toast]);
+  }, [projectId, ytQueryParam, titleQueryParam, selectedClipId, toast]);
 
   useEffect(() => {
     loadProject();
@@ -530,6 +537,10 @@ export default function ProjectEditorPage() {
           <ClipPreviewPlayer
             clip={activeClip}
             aspectRatio={project.aspectRatio}
+            sourceUrl={
+              project.sourceUrl ||
+              (ytQueryParam ? `https://www.youtube.com/watch?v=${ytQueryParam}` : null)
+            }
             brandKit={brandKit}
             currentTime={currentTime}
             onTimeChange={setCurrentTime}
@@ -1130,5 +1141,24 @@ export default function ProjectEditorPage() {
         defaultClipId={activeClip.id}
       />
     </div>
+  );
+}
+
+export default function ProjectEditorPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="h-screen bg-background p-6 flex flex-col gap-4">
+          <Skeleton className="h-14 w-full" />
+          <div className="grid grid-cols-12 gap-4 flex-1">
+            <Skeleton className="col-span-3 h-full" />
+            <Skeleton className="col-span-5 h-full" />
+            <Skeleton className="col-span-4 h-full" />
+          </div>
+        </div>
+      }
+    >
+      <ProjectEditorContent />
+    </Suspense>
   );
 }

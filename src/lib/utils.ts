@@ -44,13 +44,39 @@ export function scoreColor(score: number): string {
   return "text-slate-400 border-slate-500/40 bg-slate-500/15";
 }
 
+export function extractYouTubeVideoId(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
+    if (host === "youtu.be") {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      return id && id.length >= 6 ? id.slice(0, 11) : null;
+    }
+    if (host.includes("youtube.com")) {
+      const v = parsed.searchParams.get("v");
+      if (v && v.length >= 6) return v.slice(0, 11);
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (["shorts", "embed", "live", "v"].includes(parts[0]) && parts[1]) {
+        return parts[1].slice(0, 11);
+      }
+    }
+  } catch {
+    // Allow bare 11-char video ID fallback
+    if (/^[a-zA-Z0-9_-]{11}$/.test(url.trim())) {
+      return url.trim();
+    }
+  }
+  return null;
+}
+
 export function extractVideoTitleFromUrl(url: string): string {
+  const ytId = extractYouTubeVideoId(url);
+  if (ytId) {
+    return `YouTube Video (${ytId})`;
+  }
   try {
     const parsed = new URL(url);
-    if (parsed.hostname.includes("youtube") || parsed.hostname.includes("youtu.be")) {
-      const v = parsed.searchParams.get("v") || parsed.pathname.split("/").filter(Boolean).pop() || "clip";
-      return `YouTube Video (${v.slice(0, 11)})`;
-    }
     if (parsed.hostname.includes("twitch")) {
       const slug = parsed.pathname.split("/").filter(Boolean).pop() || "stream";
       return `Twitch VOD — ${slug}`;

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { advanceProjectPipelineIfNeeded } from "@/lib/queue";
 import { getDb, mutateDb } from "@/lib/store";
+import { extractYouTubeVideoId } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectSourceType } from "@/types";
 
 export async function GET(
@@ -18,14 +19,18 @@ export async function GET(
     if (title && createdAt) {
       mutateDb((db) => {
         if (db.projects.some((p) => p.id === id)) return;
+        const srcUrl = searchParams.get("sourceUrl") || null;
+        const ytId = extractYouTubeVideoId(srcUrl);
         db.projects.unshift({
           id,
           userId: db.user.id,
           title,
           sourceType: (searchParams.get("sourceType") as ProjectSourceType) || "YOUTUBE",
-          sourceUrl: searchParams.get("sourceUrl") || null,
+          sourceUrl: srcUrl,
           videoUrl: "/media/demo-podcast.mp4",
-          thumbnailUrl: "/media/thumb-podcast.svg",
+          thumbnailUrl: ytId
+            ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`
+            : "/media/thumb-podcast.svg",
           durationSeconds: 720,
           aspectRatio: (searchParams.get("aspectRatio") as AspectRatio) || "9:16",
           sourceLanguage: "en",

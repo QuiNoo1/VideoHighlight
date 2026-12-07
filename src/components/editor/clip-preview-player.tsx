@@ -12,14 +12,80 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
+  Youtube,
 } from "lucide-react";
 import { GAMEPLAY_LIBRARY, MUSIC_LIBRARY } from "@/lib/constants";
-import { cn, formatTimecode } from "@/lib/utils";
+import { cn, extractYouTubeVideoId, formatTimecode } from "@/lib/utils";
 import type { AspectRatio, BrandKitRecord, ClipRecord, TranscriptWord } from "@/types";
+
+interface YTPlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  mute: () => void;
+  unMute: () => void;
+  setVolume: (vol: number) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getPlayerState: () => number;
+  loadVideoById: (opts: { videoId: string; startSeconds?: number; endSeconds?: number }) => void;
+  cueVideoById: (opts: { videoId: string; startSeconds?: number; endSeconds?: number }) => void;
+  destroy: () => void;
+}
+
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        element: HTMLElement | string,
+        config: {
+          videoId: string;
+          width?: string | number;
+          height?: string | number;
+          playerVars?: Record<string, string | number>;
+          events?: {
+            onReady?: (e: { target: YTPlayerInstance }) => void;
+            onStateChange?: (e: { data: number; target: YTPlayerInstance }) => void;
+          };
+        }
+      ) => YTPlayerInstance;
+      PlayerState?: {
+        PLAYING: number;
+        PAUSED: number;
+        ENDED: number;
+      };
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<void> | null = null;
+
+function loadYouTubeIframeApi(): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  if (window.YT && window.YT.Player) return Promise.resolve();
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise<void>((resolve) => {
+    const prevCallback = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      prevCallback?.();
+      resolve();
+    };
+    if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.async = true;
+      document.head.appendChild(tag);
+    }
+  });
+  return ytApiPromise;
+}
 
 export function ClipPreviewPlayer({
   clip,
   aspectRatio,
+  sourceUrl,
   brandKit,
   currentTime,
   onTimeChange,
@@ -27,6 +93,7 @@ export function ClipPreviewPlayer({
 }: {
   clip: ClipRecord;
   aspectRatio: AspectRatio;
+  sourceUrl?: string | null;
   brandKit?: BrandKitRecord | null;
   currentTime: number;
   onTimeChange: (t: number) => void;
@@ -34,14 +101,94 @@ export function ClipPreviewPlayer({
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const gameplayRef = useRef<HTMLVideoElement>(null);
+  const ytContainerRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const oscRef = useRef<OscillatorNode | null>(null);
+
+  const youtubeId = useMemo(() => extractYouTubeVideoId(sourceUrl), [sourceUrl]);
+  const [ytReady, setYtReady] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [muted, setMuted] = useState(true);
+  const [muted, setMuted] = useState(false);
 
   const clipDuration = Math.max(5, Number((clip.endSeconds - clip.startSeconds).toFixed(1)));
   const [trimStartOffset, setTrimStartOffset] = useState(0);
   const [trimEndOffset, setTrimEndOffset] = useState(clipDuration);
 
-  // Sync trim bounds when switching clips
+  // Initialize YouTube IFrame Player whenever youtubeId is present
+  useEffect(() => {
+    if (!youtubeId || !ytContainerRef.current) return;
+    let cancelled = false;
+
+    setYtReady(false);
+    loadYouTubeIframeApi().then(() => {
+      if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+
+      ytContainerRef.current.innerHTML = "";
+      const mountEl = document.createElement("div");
+      mountEl.className = "w-full h-full";
+      ytContainerRef.current.appendChild(mountEl);
+
+      ytPlayerRef.current = new window.YT.Player(mountEl, {
+        videoId: youtubeId,
+        width: "100%",
+        height: "100%",
+        playerVars: {
+          autoplay: 0,
+          controls: 0,
+          disablekb: 1,
+          fs: 0,
+          iv_load_policy: 3,
+          modestbranding: 1,
+          playsinline: 1,
+          rel: 0,
+          start: Math.max(0, Math.floor(clip.startSeconds)),
+          origin: typeof window !== "undefined" ? window.location.origin : "",
+        },
+        events: {
+          onReady: (event) => {
+            if (cancelled) return;
+            setYtReady(true);
+            event.target.setVolume(100);
+            event.target.seekTo(Math.max(0, clip.startSeconds), true);
+            event.target.pauseVideo();
+          },
+          onStateChange: (event) => {
+            if (cancelled) return;
+            if (event.data === 0) {
+              // Ended -> loop to clip start
+              event.target.seekTo(clip.startSeconds + trimStartOffset, true);
+              event.target.playVideo();
+            }
+          },
+        },
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [youtubeId]);
+
+  // Reset trim & seek when switching clips
   useEffect(() => {
     setTrimStartOffset(0);
     setTrimEndOffset(clipDuration);
@@ -50,7 +197,18 @@ export function ClipPreviewPlayer({
       videoRef.current.pause();
       videoRef.current.currentTime = 0;
     }
-  }, [clip.id, clipDuration]);
+    if (ytPlayerRef.current && ytReady) {
+      try {
+        ytPlayerRef.current.pauseVideo();
+        const safeStart = clip.startSeconds;
+        const dur = ytPlayerRef.current.getDuration?.() || 0;
+        const targetSec = dur > 10 ? safeStart % Math.max(10, dur - 10) : safeStart;
+        ytPlayerRef.current.seekTo(targetSec, true);
+      } catch {
+        // ignore
+      }
+    }
+  }, [clip.id, clip.startSeconds, clipDuration, ytReady]);
 
   // Active transcript words (original or translated)
   const activeWords: TranscriptWord[] = useMemo(() => {
@@ -64,7 +222,7 @@ export function ClipPreviewPlayer({
     return clip.transcriptWords || [];
   }, [clip.captionLanguage, clip.translatedWords, clip.transcriptWords]);
 
-  // Smooth playback timer synced with <video>
+  // Playback timer synced with YouTube Player or HTML5 video
   useEffect(() => {
     if (!playing) return;
     let rafId = 0;
@@ -73,49 +231,180 @@ export function ClipPreviewPlayer({
     const tick = (now: number) => {
       const delta = (now - lastTs) / 1000;
       lastTs = now;
-      onTimeChange(
-        currentTime + delta >= trimEndOffset ? trimStartOffset : currentTime + delta
-      );
+      const next = currentTime + delta;
+      if (next >= trimEndOffset) {
+        onTimeChange(trimStartOffset);
+        if (youtubeId && ytPlayerRef.current && ytReady) {
+          try {
+            const dur = ytPlayerRef.current.getDuration?.() || 0;
+            const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
+            ytPlayerRef.current.seekTo(baseStart + trimStartOffset, true);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        onTimeChange(next);
+      }
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, currentTime, trimStartOffset, trimEndOffset, onTimeChange]);
+  }, [playing, currentTime, trimStartOffset, trimEndOffset, onTimeChange, youtubeId, ytReady, clip.startSeconds]);
 
-  // Keep HTML5 videos synced with play/pause state
+  // Sync mute state to YouTube Player and HTML5 <video>
+  useEffect(() => {
+    if (ytPlayerRef.current && ytReady) {
+      try {
+        if (muted) ytPlayerRef.current.mute();
+        else {
+          ytPlayerRef.current.unMute();
+          ytPlayerRef.current.setVolume(100);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (videoRef.current) {
+      videoRef.current.muted = muted;
+    }
+  }, [muted, ytReady]);
+
+  // Sync play/pause to HTML5 videos (local uploads + gameplay split-screen)
   useEffect(() => {
     const v = videoRef.current;
     const g = gameplayRef.current;
     if (playing) {
-      v?.play().catch(() => {});
+      if (!youtubeId && v) {
+        v.muted = muted;
+        v.play().catch(() => {});
+      }
       g?.play().catch(() => {});
     } else {
       v?.pause();
       g?.pause();
     }
-  }, [playing, clip.splitScreenEnabled, clip.splitScreenGameplay]);
+  }, [playing, muted, youtubeId, clip.splitScreenEnabled, clip.splitScreenGameplay]);
+
+  // Subtle Web Audio background music synth (only for non-YouTube fallback clips when music is selected & unmuted)
+  const selectedMusic =
+    MUSIC_LIBRARY.find((m) => m.id === clip.bgMusicTrack) || MUSIC_LIBRARY[0];
+  const isSpeakingNow = activeWords.some(
+    (w) => currentTime >= w.start && currentTime <= w.end + 0.08
+  );
+
+  useEffect(() => {
+    const shouldPlaySynth =
+      !youtubeId && playing && !muted && selectedMusic.id !== "none" && selectedMusic.freq > 0;
+
+    if (!shouldPlaySynth) {
+      if (oscRef.current) {
+        try {
+          oscRef.current.stop();
+          oscRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        oscRef.current = null;
+      }
+      return;
+    }
+
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(selectedMusic.freq / 2, ctx.currentTime);
+      gain.gain.setValueAtTime(Math.max(0.01, clip.bgMusicVolume * 0.06), ctx.currentTime);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      oscRef.current = osc;
+      gainNodeRef.current = gain;
+    } catch {
+      // AudioContext not permitted yet
+    }
+
+    return () => {
+      if (oscRef.current) {
+        try {
+          oscRef.current.stop();
+          oscRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        oscRef.current = null;
+      }
+    };
+  }, [youtubeId, playing, muted, selectedMusic.id, selectedMusic.freq, clip.bgMusicVolume]);
+
+  // Live Auto-Ducking volume modulation on background synth
+  useEffect(() => {
+    if (!gainNodeRef.current || !audioCtxRef.current) return;
+    const base = Math.max(0.005, clip.bgMusicVolume * 0.07);
+    const target = clip.autoDucking && isSpeakingNow ? base * 0.35 : base;
+    gainNodeRef.current.gain.setTargetAtTime(target, audioCtxRef.current.currentTime, 0.08);
+  }, [isSpeakingNow, clip.autoDucking, clip.bgMusicVolume]);
 
   const togglePlay = () => {
-    if (!playing && currentTime >= trimEndOffset - 0.1) {
+    const willPlay = !playing;
+    if (willPlay && currentTime >= trimEndOffset - 0.1) {
       onTimeChange(trimStartOffset);
     }
-    setPlaying((p) => !p);
+
+    if (youtubeId && ytPlayerRef.current && ytReady) {
+      try {
+        if (willPlay) {
+          const dur = ytPlayerRef.current.getDuration?.() || 0;
+          const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
+          if (!muted) {
+            ytPlayerRef.current.unMute();
+            ytPlayerRef.current.setVolume(100);
+          } else {
+            ytPlayerRef.current.mute();
+          }
+          ytPlayerRef.current.seekTo(baseStart + currentTime, true);
+          ytPlayerRef.current.playVideo();
+        } else {
+          ytPlayerRef.current.pauseVideo();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    setPlaying(willPlay);
   };
 
   const seekTo = (sec: number) => {
     const clamped = Math.max(trimStartOffset, Math.min(trimEndOffset, sec));
     onTimeChange(clamped);
-    if (videoRef.current && videoRef.current.duration) {
+    if (youtubeId && ytPlayerRef.current && ytReady) {
+      try {
+        const dur = ytPlayerRef.current.getDuration?.() || 0;
+        const baseStart = dur > 10 ? clip.startSeconds % Math.max(10, dur - 10) : clip.startSeconds;
+        ytPlayerRef.current.seekTo(baseStart + clamped, true);
+      } catch {
+        // ignore
+      }
+    } else if (videoRef.current && videoRef.current.duration) {
       videoRef.current.currentTime = clamped % Math.max(1, videoRef.current.duration);
     }
   };
 
-  // Determine active caption chunk (4 words at a time)
+  // Active caption chunk (4 words at a time)
   const activeWordIndex = useMemo(() => {
     const idx = activeWords.findIndex((w) => currentTime >= w.start && currentTime <= w.end + 0.15);
     if (idx !== -1) return idx;
-    // Closest previous word
     for (let i = activeWords.length - 1; i >= 0; i--) {
       if (currentTime >= activeWords[i].start) return i;
     }
@@ -124,14 +413,9 @@ export function ClipPreviewPlayer({
 
   const chunkStart = Math.floor(activeWordIndex / 4) * 4;
   const visibleChunk = activeWords.slice(chunkStart, chunkStart + 4);
-  const isSpeakingNow = activeWords.some(
-    (w) => currentTime >= w.start && currentTime <= w.end + 0.08
-  );
 
   const selectedGameplay =
     GAMEPLAY_LIBRARY.find((g) => g.id === clip.splitScreenGameplay) || GAMEPLAY_LIBRARY[0];
-  const selectedMusic =
-    MUSIC_LIBRARY.find((m) => m.id === clip.bgMusicTrack) || MUSIC_LIBRARY[0];
 
   const aspectClass =
     aspectRatio === "9:16"
@@ -140,6 +424,16 @@ export function ClipPreviewPlayer({
         ? "aspect-square max-w-[400px]"
         : "aspect-video max-w-[540px]";
 
+  // Crop horizontal 16:9 YouTube iframe cleanly to fill vertical 9:16 / 1:1 canvas
+  const ytScaleClass =
+    aspectRatio === "16:9"
+      ? "scale-100"
+      : aspectRatio === "1:1"
+        ? "scale-[1.82]"
+        : clip.splitScreenEnabled
+          ? "scale-[1.75]"
+          : "scale-[3.22]";
+
   const watermarkPosClass = {
     "top-left": "top-3 left-3",
     "top-right": "top-3 right-3",
@@ -147,8 +441,10 @@ export function ClipPreviewPlayer({
     "bottom-right": "bottom-12 right-3",
   }[brandKit?.watermarkPosition || "top-right"];
 
-  const captionAccent = clip.brandKitEnabled && brandKit?.captionAccent ? brandKit.captionAccent : "#FACC15";
-  const primaryColor = clip.brandKitEnabled && brandKit?.primaryColor ? brandKit.primaryColor : "#7C3AED";
+  const captionAccent =
+    clip.brandKitEnabled && brandKit?.captionAccent ? brandKit.captionAccent : "#FACC15";
+  const primaryColor =
+    clip.brandKitEnabled && brandKit?.primaryColor ? brandKit.primaryColor : "#3782F7";
   const effectiveMusicLevel =
     selectedMusic.id === "none"
       ? 0
@@ -162,37 +458,61 @@ export function ClipPreviewPlayer({
       <div className="flex-1 flex items-center justify-center w-full min-h-0">
         <div
           className={cn(
-            "relative w-full rounded-[1.75rem] border-[4px] border-slate-800/90 bg-slate-950 overflow-hidden shadow-2xl shadow-violet-950/30 flex flex-col transition-all duration-300",
+            "relative w-full rounded-[1.75rem] border-[4px] border-slate-800/90 bg-slate-950 overflow-hidden shadow-2xl shadow-blue-950/20 flex flex-col transition-all duration-300",
             aspectClass
           )}
           style={{
-            fontFamily: clip.brandKitEnabled && brandKit?.fontFamily ? brandKit.fontFamily : undefined,
+            fontFamily:
+              clip.brandKitEnabled && brandKit?.fontFamily ? brandKit.fontFamily : undefined,
           }}
         >
           {/* Main Speaker Video Pane */}
           <div
             className={cn(
-              "relative w-full overflow-hidden transition-all duration-300",
+              "relative w-full overflow-hidden transition-all duration-300 bg-black",
               clip.splitScreenEnabled && aspectRatio === "9:16" ? "h-1/2" : "h-full"
             )}
           >
-            <video
-              ref={videoRef}
-              src={clip.videoUrl || "/media/demo-podcast.mp4"}
-              loop
-              muted={muted}
-              playsInline
-              className={cn(
-                "w-full h-full object-cover transition-transform duration-700",
-                clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1
-                  ? "scale-110"
-                  : "scale-100"
-              )}
-            />
+            {youtubeId ? (
+              <div className="absolute inset-0 overflow-hidden pointer-events-none">
+                {/* Real YouTube IFrame scaled & center-cropped for 9:16 active speaker view */}
+                <div
+                  ref={ytContainerRef}
+                  className={cn(
+                    "w-full h-full transition-transform duration-700 origin-center",
+                    ytScaleClass,
+                    clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1
+                      ? "brightness-105"
+                      : ""
+                  )}
+                />
+                {!ytReady && (
+                  <img
+                    src={`https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`}
+                    alt="YouTube video preview"
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                )}
+              </div>
+            ) : (
+              <video
+                ref={videoRef}
+                src={clip.videoUrl || "/media/demo-podcast.mp4"}
+                loop
+                muted={muted}
+                playsInline
+                className={cn(
+                  "w-full h-full object-cover transition-transform duration-700",
+                  clip.autoZoomTransitions && playing && Math.floor(currentTime / 4) % 2 === 1
+                    ? "scale-110"
+                    : "scale-100"
+                )}
+              />
+            )}
 
             {/* Optional B-Roll Overlay Badge */}
             {clip.bRollOverlay && Math.floor(currentTime / 5) % 2 === 1 && (
-              <div className="absolute inset-0 bg-gradient-to-tr from-violet-900/45 via-transparent to-cyan-500/35 pointer-events-none transition-opacity duration-500">
+              <div className="absolute inset-0 bg-gradient-to-tr from-blue-900/40 via-transparent to-cyan-500/30 pointer-events-none transition-opacity duration-500">
                 <span className="absolute bottom-3 left-3 px-2 py-0.5 rounded bg-black/65 text-[9px] font-bold uppercase tracking-wider text-cyan-300 border border-cyan-400/30">
                   AI B-Roll Cutaway
                 </span>
@@ -260,7 +580,7 @@ export function ClipPreviewPlayer({
 
           {/* Split-Screen Gameplay Pane */}
           {clip.splitScreenEnabled && aspectRatio === "9:16" && (
-            <div className="h-1/2 w-full relative border-t-2 border-violet-500/70 overflow-hidden bg-slate-900">
+            <div className="h-1/2 w-full relative border-t-2 border-[#2e90fa]/80 overflow-hidden bg-slate-900">
               <video
                 ref={gameplayRef}
                 src={selectedGameplay.videoUrl}
@@ -269,7 +589,7 @@ export function ClipPreviewPlayer({
                 playsInline
                 className="w-full h-full object-cover"
               />
-              <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/70 text-[9px] font-bold text-violet-300">
+              <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/70 text-[9px] font-bold text-blue-300">
                 <Gamepad2 className="w-2.5 h-2.5" /> {selectedGameplay.name}
               </span>
             </div>
@@ -309,7 +629,7 @@ export function ClipPreviewPlayer({
                         key={wordObj.id}
                         className={cn(
                           "text-sm sm:text-base font-extrabold px-1.5 py-0.5 rounded-md transition-all duration-100",
-                          isCurrent ? "text-white scale-105 shadow-lg" : "text-white bg-black/50"
+                          isCurrent ? "text-white scale-105 shadow-lg" : "text-white bg-black/55"
                         )}
                         style={{
                           backgroundColor: isCurrent ? primaryColor : undefined,
@@ -336,7 +656,6 @@ export function ClipPreviewPlayer({
                     );
                   }
 
-                  // CLEAN
                   return (
                     <span
                       key={wordObj.id}
@@ -367,28 +686,30 @@ export function ClipPreviewPlayer({
             </div>
           )}
 
-          {/* Center Tap Play Overlay when paused */}
-          {!playing && (
-            <button
-              onClick={togglePlay}
-              className="absolute inset-0 z-10 flex items-center justify-center bg-black/20 hover:bg-black/10 transition-colors group"
-              aria-label="Play preview"
-            >
-              <div className="w-14 h-14 rounded-full bg-violet-600/90 text-white flex items-center justify-center shadow-2xl group-hover:scale-105 transition-transform">
+          {/* Click Anywhere to Play/Pause */}
+          <button
+            onClick={togglePlay}
+            className={cn(
+              "absolute inset-0 z-10 flex items-center justify-center transition-colors group",
+              playing ? "bg-transparent hover:bg-black/15" : "bg-black/25 hover:bg-black/15"
+            )}
+            aria-label={playing ? "Pause preview" : "Play preview with sound"}
+          >
+            {!playing && (
+              <div className="w-14 h-14 rounded-full bg-[#3782F7] text-white flex items-center justify-center shadow-2xl group-hover:scale-105 transition-transform">
                 <Play className="w-6 h-6 fill-current ml-0.5" />
               </div>
-            </button>
-          )}
+            )}
+          </button>
         </div>
       </div>
 
       {/* Simple No-Timeline Playback & Trim Controls */}
-      <div className="w-full max-w-lg mt-4 rounded-2xl border border-border bg-card/90 p-3.5 space-y-3">
-        {/* Playhead Scrubber + Start/End Trim Handles */}
+      <div className="w-full max-w-lg mt-4 rounded-2xl border border-border bg-card p-3.5 space-y-3 shadow-sm">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
             <span className="text-foreground font-semibold">{formatTimecode(currentTime)}</span>
-            <span className="inline-flex items-center gap-1 text-violet-400 font-sans font-semibold">
+            <span className="inline-flex items-center gap-1 text-[#3782F7] font-sans font-semibold">
               <Scissors className="w-3 h-3" />
               Trim: {formatTimecode(trimStartOffset)} – {formatTimecode(trimEndOffset)}
             </span>
@@ -396,18 +717,16 @@ export function ClipPreviewPlayer({
           </div>
 
           {/* Visual Trim Bar */}
-          <div className="relative h-7 rounded-lg bg-secondary/80 overflow-hidden flex items-center px-1">
-            {/* Selected Range Fill */}
+          <div className="relative h-7 rounded-lg bg-muted overflow-hidden flex items-center px-1">
             <div
-              className="absolute top-0 bottom-0 bg-violet-500/20 border-x-2 border-violet-500 pointer-events-none"
+              className="absolute top-0 bottom-0 bg-[#3782F7]/20 border-x-2 border-[#3782F7] pointer-events-none"
               style={{
                 left: `${(trimStartOffset / clipDuration) * 100}%`,
                 right: `${100 - (trimEndOffset / clipDuration) * 100}%`,
               }}
             />
-            {/* Playhead Indicator */}
             <div
-              className="absolute top-0 bottom-0 w-0.5 bg-cyan-400 shadow-[0_0_8px_#22d3ee] pointer-events-none z-10"
+              className="absolute top-0 bottom-0 w-0.5 bg-[#2e90fa] shadow-[0_0_8px_#2e90fa] pointer-events-none z-10"
               style={{ left: `${Math.min(100, (currentTime / clipDuration) * 100)}%` }}
             />
             <input
@@ -422,7 +741,6 @@ export function ClipPreviewPlayer({
             />
           </div>
 
-          {/* Dedicated Simple Trim Sliders */}
           <div className="grid grid-cols-2 gap-3 pt-1">
             <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
               <span className="shrink-0 font-semibold">In</span>
@@ -443,7 +761,7 @@ export function ClipPreviewPlayer({
                     Number((clip.startSeconds + trimEndOffset).toFixed(1))
                   )
                 }
-                className="w-full accent-violet-500 h-1.5"
+                className="w-full accent-[#3782F7] h-1.5"
               />
             </label>
             <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -465,44 +783,56 @@ export function ClipPreviewPlayer({
                     Number((clip.startSeconds + trimEndOffset).toFixed(1))
                   )
                 }
-                className="w-full accent-violet-500 h-1.5"
+                className="w-full accent-[#3782F7] h-1.5"
               />
             </label>
           </div>
         </div>
 
-        {/* Bottom Controls + Auto-Ducking Audio Meter */}
-        <div className="flex items-center justify-between pt-1 border-t border-border/60">
+        {/* Bottom Controls + Source & Auto-Ducking Indicator */}
+        <div className="flex items-center justify-between pt-1 border-t border-border/60 gap-2">
           <div className="flex items-center gap-1.5">
             <button
               onClick={togglePlay}
-              className="w-9 h-9 rounded-xl bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center transition-colors"
+              className="w-9 h-9 rounded-xl bg-[#3782F7] hover:bg-[#256ef0] text-white flex items-center justify-center transition-colors"
               aria-label={playing ? "Pause" : "Play"}
             >
-              {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+              {playing ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              )}
             </button>
             <button
               onClick={() => seekTo(trimStartOffset)}
-              className="w-8 h-8 rounded-lg hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center"
+              className="w-8 h-8 rounded-lg hover:bg-muted text-muted-foreground hover:text-foreground flex items-center justify-center"
               title="Restart clip"
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => setMuted((m) => !m)}
-              className="w-8 h-8 rounded-lg hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center justify-center"
-              title={muted ? "Unmute" : "Mute"}
+              className={cn(
+                "w-8 h-8 rounded-lg hover:bg-muted flex items-center justify-center",
+                muted ? "text-rose-500" : "text-[#3782F7]"
+              )}
+              title={muted ? "Unmute audio" : "Mute audio"}
             >
               {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
+            {youtubeId && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-500/10 text-red-600 dark:text-red-400 text-[10px] font-bold">
+                <Youtube className="w-3 h-3" />
+                Live YT Audio
+              </span>
+            )}
           </div>
 
-          {/* Live Music & Auto-Ducking Indicator */}
           <div className="flex items-center gap-2 text-[11px]">
             {selectedMusic.id !== "none" ? (
-              <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-secondary/70 border border-border">
-                <Music2 className="w-3.5 h-3.5 text-violet-400" />
-                <span className="font-medium text-foreground max-w-[110px] truncate">
+              <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-muted border border-border">
+                <Music2 className="w-3.5 h-3.5 text-[#3782F7]" />
+                <span className="font-medium text-foreground max-w-[105px] truncate">
                   {selectedMusic.name}
                 </span>
                 {clip.autoDucking && (
@@ -510,17 +840,17 @@ export function ClipPreviewPlayer({
                     className={cn(
                       "px-1.5 py-0.5 rounded text-[9px] font-bold uppercase",
                       isSpeakingNow && playing
-                        ? "bg-emerald-500/20 text-emerald-400"
-                        : "bg-violet-500/20 text-violet-300"
+                        ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+                        : "bg-blue-500/15 text-[#3782F7]"
                     )}
                   >
-                    Ducking {effectiveMusicLevel}%
+                    Duck {effectiveMusicLevel}%
                   </span>
                 )}
               </div>
             ) : (
               <span className="text-muted-foreground inline-flex items-center gap-1">
-                <Sparkles className="w-3 h-3 text-violet-400" /> Speech Only
+                <Sparkles className="w-3 h-3 text-[#3782F7]" /> Original Audio
               </span>
             )}
           </div>
