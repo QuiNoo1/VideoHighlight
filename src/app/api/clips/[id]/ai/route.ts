@@ -109,59 +109,49 @@ export async function POST(
       );
     }
 
-    // Slice exact words matching this clip's [startSeconds, endSeconds], or regenerate all project clips if requested
-    const inRange = real.words.filter(
-      (w) => w.start >= clip.startSeconds - 0.5 && w.end <= clip.endSeconds + 1.0
-    );
-
-    if (inRange.length >= 8) {
-      const base = inRange[0].start;
-      const syncedWords = inRange.map((w, idx) => ({
-        id: `sync_${idx}`,
-        word: w.word,
-        start: Number(Math.max(0, w.start - base).toFixed(2)),
-        end: Number(Math.max(0.08, w.end - base).toFixed(2)),
-      }));
-      const updated = mutateDb((state) => {
-        const target = state.clips.find((c) => c.id === id);
-        if (!target) return null;
-        target.startSeconds = Number(base.toFixed(2));
-        target.endSeconds = Number(inRange[inRange.length - 1].end.toFixed(2));
-        target.durationSeconds = Number((target.endSeconds - target.startSeconds).toFixed(1));
-        target.transcriptWords = syncedWords;
-        target.translatedWords = {};
-        target.captionLanguage = "en";
-        target.updatedAt = new Date().toISOString();
-        return target;
-      });
-      return NextResponse.json({ clip: updated, wordCount: syncedWords.length });
-    }
-
-    // Otherwise extract fresh viral clips aligned to exact real timestamps
+    // Re-sync ALL clips of this project from the real YouTube transcript so every clip matches 100%
     const freshClips = extractViralClipsFromRealTranscript({
       words: real.words,
       durationSeconds: real.durationSeconds,
       videoTitle: real.title || project?.title || "YouTube Video",
     });
-    const best = freshClips[0];
-    if (!best) {
+    if (freshClips.length === 0) {
       return NextResponse.json({ error: "No speech segment found." }, { status: 404 });
     }
+
     const updated = mutateDb((state) => {
-      const target = state.clips.find((c) => c.id === id);
-      if (!target) return null;
-      target.startSeconds = best.startSeconds;
-      target.endSeconds = best.endSeconds;
-      target.durationSeconds = Number((best.endSeconds - best.startSeconds).toFixed(1));
-      target.transcriptWords = best.transcriptWords;
-      target.translatedWords = {};
-      target.captionLanguage = "en";
-      target.title = best.title;
-      target.hookTitle = best.hookTitle;
-      target.updatedAt = new Date().toISOString();
-      return target;
+      const projectClips = state.clips
+        .filter((c) => c.projectId === clip.projectId)
+        .sort((a, b) => b.viralityScore - a.viralityScore);
+
+      let activeUpdated = null;
+      projectClips.forEach((existingClip, idx) => {
+        const fresh = freshClips[idx % freshClips.length];
+        if (!fresh) return;
+        existingClip.startSeconds = fresh.startSeconds;
+        existingClip.endSeconds = fresh.endSeconds;
+        existingClip.durationSeconds = Number((fresh.endSeconds - fresh.startSeconds).toFixed(1));
+        existingClip.transcriptWords = fresh.transcriptWords;
+        existingClip.transcriptSource = "youtube";
+        existingClip.translatedWords = {};
+        existingClip.dubbingSegments = [];
+        existingClip.dubbingAudioUrl = null;
+        existingClip.captionLanguage = "en";
+        existingClip.title = fresh.title;
+        existingClip.hookTitle = fresh.hookTitle;
+        existingClip.viralityScore = fresh.viralityScore;
+        existingClip.viralityReason = fresh.viralityReason;
+        existingClip.updatedAt = new Date().toISOString();
+        if (existingClip.id === id) activeUpdated = existingClip;
+      });
+      return { activeUpdated, allClips: projectClips };
     });
-    return NextResponse.json({ clip: updated, wordCount: best.transcriptWords.length });
+
+    return NextResponse.json({
+      clip: updated.activeUpdated,
+      clips: updated.allClips,
+      wordCount: freshClips[0].transcriptWords.length,
+    });
   }
 
   return NextResponse.json({ error: "Unsupported AI action" }, { status: 400 });

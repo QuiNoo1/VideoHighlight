@@ -68,6 +68,7 @@ async function finalizeProjectClips(projectId: string): Promise<void> {
           exportedUrl: null,
           thumbnailUrl: target.thumbnailUrl || "/media/thumb-podcast.svg",
           transcriptWords: c.transcriptWords,
+          transcriptSource: c.transcriptSource || "ai",
           captionLanguage: target.captionLanguage || "en",
           translatedWords: {},
           captionTemplate: target.presetStyle || "BOLD",

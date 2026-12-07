@@ -85,6 +85,7 @@ function ProjectEditorContent() {
   const [translating, setTranslating] = useState(false);
   const [syncingTranscript, setSyncingTranscript] = useState(false);
   const [generatingDub, setGeneratingDub] = useState(false);
+  const [dubScriptDraft, setDubScriptDraft] = useState("");
   const [browserVoices, setBrowserVoices] = useState<Array<{ name: string; lang: string }>>([]);
 
   useEffect(() => {
@@ -141,6 +142,17 @@ function ProjectEditorContent() {
     () => clips.find((c) => c.id === selectedClipId) || clips[0] || null,
     [clips, selectedClipId]
   );
+
+  // Keep editable dubbing script synced when switching clip or dubbing language
+  useEffect(() => {
+    if (!activeClip) return;
+    const lang = activeClip.dubbingLanguage || "vi";
+    const words =
+      lang !== "en" && activeClip.translatedWords?.[lang]?.length
+        ? activeClip.translatedWords[lang]
+        : activeClip.transcriptWords;
+    setDubScriptDraft(words.map((w) => w.word).join(" "));
+  }, [activeClip?.id, activeClip?.dubbingLanguage, activeClip?.translatedWords, activeClip?.transcriptWords]);
 
   const persistClipPatch = useCallback(
     async (clipId: string, patch: Partial<ClipRecord>) => {
@@ -265,19 +277,22 @@ function ProjectEditorContent() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Sync failed");
-      if (data.clip) {
+      if (Array.isArray(data.clips) && data.clips.length > 0) {
+        setClips(data.clips);
+        setCurrentTime(0);
+      } else if (data.clip) {
         setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
         setCurrentTime(0);
       }
       toast({
-        title: `Synced ${data.wordCount || 0} real words from YouTube!`,
-        description: "Word-by-word timestamps are now locked to the real audio track.",
+        title: `Đã đồng bộ ${data.wordCount || 0} từ thật từ YouTube!`,
+        description: "Toàn bộ 4 clips đã khớp đúng nội dung & mốc thời gian gốc của video.",
         variant: "success",
       });
     } catch (err) {
       toast({
-        title: "Could not sync YouTube transcript",
-        description: err instanceof Error ? err.message : "Try another YouTube video with captions",
+        title: "Không thể lấy phụ đề từ YouTube",
+        description: err instanceof Error ? err.message : "Video này có thể đang tắt phụ đề.",
         variant: "error",
       });
     } finally {
@@ -285,7 +300,10 @@ function ProjectEditorContent() {
     }
   };
 
-  const handleGenerateDubbing = async (overrideLang?: string) => {
+  const handleGenerateDubbing = async (
+    overrideLang?: string,
+    opts?: { customScript?: string; forceRetranslate?: boolean }
+  ) => {
     if (!activeClip) return;
     const targetLanguage = overrideLang || activeClip.dubbingLanguage || "vi";
     setGeneratingDub(true);
@@ -298,8 +316,10 @@ function ProjectEditorContent() {
           voice: activeClip.dubbingVoice || "nova",
           speed: activeClip.dubbingSpeed ?? 1.05,
           pitch: activeClip.dubbingPitch ?? 1.0,
-          originalVolume: activeClip.dubbingOriginalVolume ?? 0.12,
+          originalVolume: activeClip.dubbingOriginalVolume ?? 0.08,
           syncCaptions: true,
+          forceRetranslate: opts?.forceRetranslate ?? false,
+          customScript: opts?.customScript,
         }),
       });
       const data = await res.json();
@@ -307,19 +327,22 @@ function ProjectEditorContent() {
       if (data.clip) {
         setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
       }
+      if (typeof data.script === "string") {
+        setDubScriptDraft(data.script);
+      }
       const langName = LANGUAGES.find((l) => l.code === targetLanguage)?.label || targetLanguage;
       toast({
-        title: `AI Voice Dubbing Ready (${langName})!`,
+        title: `Lồng tiếng AI (${langName}) đã sẵn sàng!`,
         description:
-          data.engine === "openai-tts"
-            ? "Generated studio MP3 voice track via OpenAI TTS. Hit Play to listen!"
-            : "Translated real transcript & armed Neural Voice Dubbing. Hit Play to hear it live!",
+          data.mp3ReadyCount > 0
+            ? `Đã tạo xong ${data.mp3ReadyCount}/${data.segmentCount} câu audio MP3 thật. Bấm Play trên video để nghe!`
+            : "Đã dịch xong và bật giọng đọc đồng bộ. Bấm Play để nghe ngay!",
         variant: "success",
       });
     } catch (err) {
       toast({
-        title: "Could not generate dubbing",
-        description: err instanceof Error ? err.message : "Try again",
+        title: "Không tạo được lồng tiếng",
+        description: err instanceof Error ? err.message : "Thử lại sau",
         variant: "error",
       });
     } finally {
@@ -327,40 +350,18 @@ function ProjectEditorContent() {
     }
   };
 
-  const handlePreviewDubVoice = () => {
-    if (!activeClip || typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    const langCode = activeClip.dubbingLanguage || "vi";
-    const langMeta = LANGUAGES.find((l) => l.code === langCode) || LANGUAGES[0];
-    const sourceWords =
-      langCode !== "en" && activeClip.translatedWords?.[langCode]?.length
-        ? activeClip.translatedWords[langCode]
-        : activeClip.transcriptWords;
-    const sampleText = sourceWords
-      .slice(0, 14)
-      .map((w) => w.word)
-      .join(" ");
+  const handlePreviewDubVoice = async () => {
+    if (!activeClip) return;
+    const firstMp3 = activeClip.dubbingSegments?.find((s) => Boolean(s.audioDataUrl))?.audioDataUrl;
+    if (firstMp3) {
+      const audio = new Audio(firstMp3);
+      audio.playbackRate = activeClip.dubbingSpeed ?? 1.05;
+      audio.play().catch(() => {});
+      return;
+    }
 
-    const synth = window.speechSynthesis;
-    synth.cancel();
-    const utter = new SpeechSynthesisUtterance(
-      sampleText || "Xin chào, đây là giọng lồng tiếng AI trên Ssemble."
-    );
-    utter.lang = langMeta.bcp47;
-    const preset = DUBBING_VOICE_PRESETS.find((v) => v.id === activeClip.dubbingVoice);
-    utter.rate = activeClip.dubbingSpeed ?? 1.05;
-    utter.pitch = activeClip.dubbingPitch ?? preset?.pitch ?? 1.0;
-
-    const voices = synth.getVoices();
-    const matched =
-      voices.find((v) => v.name === activeClip.dubbingVoice) ||
-      voices.find(
-        (v) =>
-          v.lang.toLowerCase().startsWith(langCode.toLowerCase()) &&
-          /natural|neural|google|online/i.test(v.name)
-      ) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.toLowerCase()));
-    if (matched) utter.voice = matched;
-    synth.speak(utter);
+    // Generate real MP3 immediately if not yet synthesized, then play sample
+    await handleGenerateDubbing(activeClip.dubbingLanguage || "vi");
   };
 
   const handleApplyBatchStyle = async () => {
@@ -914,20 +915,32 @@ function ProjectEditorContent() {
                     size="sm"
                     className="w-full"
                     disabled={generatingDub}
-                    onClick={() => handleGenerateDubbing(activeClip.dubbingLanguage || "vi")}
+                    onClick={() =>
+                      handleGenerateDubbing(activeClip.dubbingLanguage || "vi", {
+                        forceRetranslate: true,
+                      })
+                    }
                   >
                     {generatingDub ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Đang dịch &amp; tạo giọng lồng tiếng...
+                        Đang dịch chuẩn &amp; tạo audio MP3...
                       </>
                     ) : (
                       <>
                         <Sparkles className="w-3.5 h-3.5" />
-                        Dịch &amp; Bật Lồng Tiếng Ngay
+                        Dịch Chuẩn &amp; Tạo Lồng Tiếng MP3
                       </>
                     )}
                   </Button>
+
+                  {activeClip.dubbingSegments && activeClip.dubbingSegments.length > 0 && (
+                    <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      ✓ Đã tạo xong{" "}
+                      {activeClip.dubbingSegments.filter((s) => Boolean(s.audioDataUrl)).length}/
+                      {activeClip.dubbingSegments.length} đoạn audio MP3 khớp từng câu
+                    </p>
+                  )}
                 </div>
 
                 {/* Voice Selection */}
@@ -1055,21 +1068,35 @@ function ProjectEditorContent() {
                   </div>
                 </div>
 
-                {/* Dubbing Script Preview */}
-                <div className="rounded-xl border border-border bg-background p-3.5 space-y-1.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                    Kịch bản lồng tiếng ({(activeClip.dubbingLanguage || "vi").toUpperCase()})
-                  </p>
-                  <p className="text-xs text-foreground/90 leading-relaxed max-h-32 overflow-y-auto">
-                    {(activeClip.dubbingLanguage &&
-                    activeClip.dubbingLanguage !== "en" &&
-                    activeClip.translatedWords?.[activeClip.dubbingLanguage]?.length
-                      ? activeClip.translatedWords[activeClip.dubbingLanguage]
-                      : activeClip.transcriptWords
-                    )
-                      .map((w) => w.word)
-                      .join(" ")}
-                  </p>
+                {/* Editable Dubbing Script */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                      Kịch bản lồng tiếng ({(activeClip.dubbingLanguage || "vi").toUpperCase()})
+                    </p>
+                    <span className="text-[10px] text-muted-foreground">Chỉnh sửa trực tiếp</span>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={dubScriptDraft}
+                    onChange={(e) => setDubScriptDraft(e.target.value)}
+                    placeholder="Nhập hoặc sửa lời lồng tiếng..."
+                    className="w-full p-2.5 rounded-lg border border-input bg-card text-xs text-foreground leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#3782F7]"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    disabled={generatingDub || !dubScriptDraft.trim()}
+                    onClick={() =>
+                      handleGenerateDubbing(activeClip.dubbingLanguage || "vi", {
+                        customScript: dubScriptDraft,
+                      })
+                    }
+                  >
+                    <Mic className="w-3.5 h-3.5 text-[#3782F7]" />
+                    Áp Dụng Kịch Bản Này &amp; Tạo Lại MP3
+                  </Button>
                 </div>
               </div>
             )}

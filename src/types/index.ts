@@ -27,6 +27,14 @@ export interface TranscriptWord {
   end: number;
 }
 
+export interface DubbingSegment {
+  index: number;
+  start: number;
+  end: number;
+  text: string;
+  audioDataUrl: string | null;
+}
+
 export interface UserRecord {
   id: string;
   email: string;
@@ -81,6 +89,7 @@ export interface ClipRecord {
   exportedUrl: string | null;
   thumbnailUrl: string;
   transcriptWords: TranscriptWord[];
+  transcriptSource?: "youtube" | "ai" | "manual";
   captionLanguage: string;
   translatedWords: Record<string, TranscriptWord[]>;
   captionTemplate: CaptionTemplate;
@@ -104,6 +113,7 @@ export interface ClipRecord {
   dubbingPitch?: number;
   dubbingOriginalVolume?: number;
   dubbingAudioUrl?: string | null;
+  dubbingSegments?: DubbingSegment[];
   brandKitEnabled: boolean;
   brandKitId: string | null;
   createdAt: string;

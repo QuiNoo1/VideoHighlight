@@ -15,6 +15,7 @@ export interface GeneratedClipCandidate {
   hookTitle: string;
   hookCta: string;
   transcriptWords: TranscriptWord[];
+  transcriptSource?: "youtube" | "ai" | "manual";
 }
 
 function buildWordsFromSentence(text: string, totalDuration: number): TranscriptWord[] {
@@ -55,7 +56,7 @@ export async function generateViralClipsForProject(params: {
         videoTitle: realTranscript.title || params.title,
       });
       if (realClips.length > 0) {
-        return realClips;
+        return realClips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
       }
     }
   }
@@ -323,38 +324,60 @@ const DEMO_TRANSLATION_PREFIXES: Record<string, string[]> = {
   ],
 };
 
+export interface SentenceSegment {
+  index: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
 /**
- * Translates word-level captions preserving timestamps.
- * 1) Uses OpenAI GPT-4o-mini when OPENAI_API_KEY is configured.
- * 2) Otherwise translates the REAL transcript text accurately via Google Translate public endpoint.
- * 3) Falls back to local dictionary only if offline.
+ * Groups word-level transcript entries into natural spoken sentence segments (3–5s each)
+ * respecting punctuation and speech pauses so translations and dubbing stay frame-accurate.
  */
-export async function translateCaptionsWithAI(params: {
-  words: TranscriptWord[];
-  targetLanguage: string;
-}): Promise<TranscriptWord[]> {
-  const fullText = params.words.map((w) => w.word).join(" ").trim();
-  if (!fullText) return params.words;
-  const startOffset = params.words[0]?.start ?? 0;
-  const endOffset = params.words[params.words.length - 1]?.end ?? 20;
-  const span = Math.max(2, endOffset - startOffset);
+export function groupWordsIntoSentences(words: TranscriptWord[]): SentenceSegment[] {
+  const segs: SentenceSegment[] = [];
+  let buf: TranscriptWord[] = [];
 
-  const mapTranslatedTextToTimestamps = (translated: string): TranscriptWord[] => {
-    const tokens = translated.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return params.words;
-    const step = span / tokens.length;
-    return tokens.map((word, idx) => {
-      const s = Number((startOffset + idx * step).toFixed(2));
-      const e = Number((startOffset + (idx + 0.94) * step).toFixed(2));
-      return {
-        id: `tr_${params.targetLanguage}_${idx}`,
-        word,
-        start: s,
-        end: Math.max(s + 0.08, e),
-      };
-    });
-  };
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    buf.push(w);
+    const next = words[i + 1];
+    const durationSoFar = w.end - buf[0].start;
+    const hasPause = next && next.start - w.end >= 0.38;
+    const endsPunct = /[.!?。！？]$/.test(w.word);
+    const charLen = buf.reduce((acc, x) => acc + x.word.length + 1, 0);
 
+    if (
+      !next ||
+      endsPunct ||
+      (hasPause && buf.length >= 4) ||
+      buf.length >= 13 ||
+      charLen >= 135 ||
+      durationSoFar >= 4.8
+    ) {
+      segs.push({
+        index: segs.length,
+        start: Number(buf[0].start.toFixed(2)),
+        end: Number(Math.max(buf[0].start + 0.4, buf[buf.length - 1].end).toFixed(2)),
+        text: buf.map((x) => x.word).join(" ").trim(),
+      });
+      buf = [];
+    }
+  }
+  return segs;
+}
+
+async function translateSingleSentence(
+  text: string,
+  sourceLang: string,
+  targetLang: string
+): Promise<string> {
+  const clean = text.trim();
+  if (!clean) return clean;
+  if (sourceLang === targetLang) return clean;
+
+  // 1. OpenAI GPT-4o-mini if configured
   if (env.openAiApiKey) {
     try {
       const response = await fetch("https://api.openai.com/v1/chat/completions", {
@@ -368,62 +391,125 @@ export async function translateCaptionsWithAI(params: {
           messages: [
             {
               role: "system",
-              content: `Translate the following spoken short-form video transcript naturally into language code "${params.targetLanguage}". Keep it concise and suitable for voice dubbing & captions. Return ONLY the translated text without quotes.`,
+              content: `Translate this spoken sentence accurately and naturally into language code "${targetLang}" for video captions & dubbing. Preserve exact meaning. Return ONLY the translated sentence.`,
             },
-            { role: "user", content: fullText },
+            { role: "user", content: clean },
           ],
         }),
       });
       if (response.ok) {
         const data = await response.json();
-        const translated = data.choices?.[0]?.message?.content?.trim();
-        if (translated) {
-          return mapTranslatedTextToTimestamps(translated);
-        }
+        const out = data.choices?.[0]?.message?.content?.trim();
+        if (out) return out;
       }
     } catch {
-      // Fall through to free live translator
+      // Fall through to MyMemory
     }
   }
 
-  // Real translation of the actual transcript text (works without API keys)
+  // 2. MyMemory official free translation API (reliable JSON, zero captcha)
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
-    const tl = params.targetLanguage === "zh" ? "zh-CN" : params.targetLanguage;
+    const tl = targetLang === "zh" ? "zh-CN" : targetLang;
+    const sl = sourceLang === "zh" ? "zh-CN" : sourceLang || "en";
     const res = await fetch(
-      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
-        tl
-      )}&dt=t&q=${encodeURIComponent(fullText)}`,
+      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clean)}&langpair=${encodeURIComponent(
+        `${sl}|${tl}`
+      )}`,
       { signal: controller.signal }
     );
     clearTimeout(timer);
     if (res.ok) {
       const data = await res.json();
+      const translated = data?.responseData?.translatedText;
+      if (
+        typeof translated === "string" &&
+        translated.trim().length > 0 &&
+        !translated.toUpperCase().includes("MYMEMORY WARNING")
+      ) {
+        return translated.trim();
+      }
+    }
+  } catch {
+    // Fall through to secondary endpoint
+  }
+
+  // 3. Secondary fallback: Google gtx only if JSON is valid
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const tl = targetLang === "zh" ? "zh-CN" : targetLang;
+    const res = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+        tl
+      )}&dt=t&q=${encodeURIComponent(clean)}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok && contentType.includes("json")) {
+      const data = await res.json();
       if (Array.isArray(data?.[0])) {
-        const translated = data[0]
+        const out = data[0]
           .map((seg: unknown) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
           .join(" ")
           .replace(/\s+/g, " ")
           .trim();
-        if (translated.length > 0) {
-          return mapTranslatedTextToTimestamps(translated);
-        }
+        if (out) return out;
       }
     }
   } catch {
-    // Fallback below if offline
+    // Keep original sentence instead of returning fake unrelated text
   }
 
-  if (params.targetLanguage === "en") {
+  return clean;
+}
+
+/**
+ * Sentence-aligned translation preserving exact per-sentence timestamps.
+ * Never returns unrelated hardcoded demo text.
+ */
+export async function translateCaptionsWithAI(params: {
+  words: TranscriptWord[];
+  targetLanguage: string;
+  sourceLanguage?: string;
+}): Promise<TranscriptWord[]> {
+  if (!params.words || params.words.length === 0) return [];
+  const srcLang = params.sourceLanguage || "en";
+  if (params.targetLanguage === srcLang) {
     return params.words;
   }
 
-  const dict = DEMO_TRANSLATION_PREFIXES[params.targetLanguage];
-  if (dict) {
-    return mapTranslatedTextToTimestamps(dict.join(" "));
+  const sentences = groupWordsIntoSentences(params.words);
+  const translatedSentences = await Promise.all(
+    sentences.map((seg) => translateSingleSentence(seg.text, srcLang, params.targetLanguage))
+  );
+
+  const resultWords: TranscriptWord[] = [];
+  let globalCounter = 0;
+
+  for (let i = 0; i < sentences.length; i++) {
+    const seg = sentences[i];
+    const translated = translatedSentences[i] || seg.text;
+    const tokens = translated.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+
+    const span = Math.max(0.35, seg.end - seg.start);
+    const step = span / tokens.length;
+    for (let j = 0; j < tokens.length; j++) {
+      const start = Number((seg.start + j * step).toFixed(2));
+      const end = Number((seg.start + (j + 0.94) * step).toFixed(2));
+      resultWords.push({
+        id: `tr_${params.targetLanguage}_${globalCounter++}`,
+        word: tokens[j],
+        start,
+        end: Math.max(Number((start + 0.08).toFixed(2)), end),
+      });
+    }
   }
-  return params.words;
+
+  return resultWords.length > 0 ? resultWords : params.words;
 }
 
 /**

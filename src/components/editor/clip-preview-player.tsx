@@ -109,6 +109,8 @@ export function ClipPreviewPlayer({
   const gainNodeRef = useRef<GainNode | null>(null);
   const oscRef = useRef<OscillatorNode | null>(null);
   const lastSpokenSegRef = useRef<number>(-1);
+  const dubPlayingRef = useRef<boolean>(false);
+  const pendingDubIdxRef = useRef<number | null>(null);
   const baseStartRef = useRef<number>(clip.startSeconds);
 
   const youtubeId = useMemo(() => extractYouTubeVideoId(sourceUrl), [sourceUrl]);
@@ -238,28 +240,38 @@ export function ClipPreviewPlayer({
     return activeWords;
   }, [clip.dubbingLanguage, clip.captionLanguage, clip.translatedWords, activeWords]);
 
-  // Group dubbing words into natural spoken sentences (~11 words each) with exact start timestamps
+  // Prefer server-synthesized MP3 dubbing segments (real audio/mpeg per sentence!)
   const dubbingSegments = useMemo(() => {
-    const segs: Array<{ index: number; start: number; end: number; text: string }> = [];
+    if (clip.dubbingSegments && clip.dubbingSegments.length > 0) {
+      return clip.dubbingSegments;
+    }
+    const segs: Array<{
+      index: number;
+      start: number;
+      end: number;
+      text: string;
+      audioDataUrl: string | null;
+    }> = [];
     let buf: TranscriptWord[] = [];
     for (let i = 0; i < dubbingWords.length; i++) {
       const w = dubbingWords[i];
       buf.push(w);
       const next = dubbingWords[i + 1];
-      const hasPause = next && next.start - w.end > 0.45;
+      const hasPause = next && next.start - w.end > 0.38;
       const endsPunct = /[.!?。！？]$/.test(w.word);
-      if (buf.length >= 11 || endsPunct || hasPause || !next) {
+      if (buf.length >= 12 || endsPunct || hasPause || !next) {
         segs.push({
           index: segs.length,
           start: buf[0].start,
           end: buf[buf.length - 1].end,
           text: buf.map((x) => x.word).join(" "),
+          audioDataUrl: null,
         });
         buf = [];
       }
     }
     return segs;
-  }, [dubbingWords]);
+  }, [clip.dubbingSegments, dubbingWords]);
 
   // Helper to resolve actual YouTube start timestamp safely
   const getSafeYtBaseStart = () => {
@@ -353,16 +365,23 @@ export function ClipPreviewPlayer({
     }
   }, [muted, ytReady, clip.dubbingEnabled, clip.dubbingOriginalVolume]);
 
-  // Cancel browser speech synthesis cleanly on pause / disable / clip change / unmount
+  const stopAllDubbing = () => {
+    lastSpokenSegRef.current = -1;
+    dubPlayingRef.current = false;
+    pendingDubIdxRef.current = null;
+    if (dubAudioRef.current) {
+      dubAudioRef.current.pause();
+      dubAudioRef.current.currentTime = 0;
+    }
+    if (typeof window !== "undefined" && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
+  };
+
+  // Stop dubbing cleanly on pause / disable / clip change / mute / unmount
   useEffect(() => {
     if (!playing || !clip.dubbingEnabled || muted) {
-      lastSpokenSegRef.current = -1;
-      if (typeof window !== "undefined" && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-      }
-      if (dubAudioRef.current) {
-        dubAudioRef.current.pause();
-      }
+      stopAllDubbing();
     }
     return () => {
       if (typeof window !== "undefined" && window.speechSynthesis) {
@@ -371,33 +390,39 @@ export function ClipPreviewPlayer({
     };
   }, [playing, clip.dubbingEnabled, clip.id, muted]);
 
-  // Real-time AI Dubbing Engine (OpenAI TTS <audio> OR synced Browser Neural SpeechSynthesis)
-  useEffect(() => {
-    if (!playing || !clip.dubbingEnabled || muted) return;
+  const playDubbingSegment = (segIndex: number) => {
+    const seg = dubbingSegments[segIndex];
+    if (!seg || !playing || !clip.dubbingEnabled || muted) return;
 
-    // Mode A: Server-generated OpenAI TTS audio track
-    if (clip.dubbingAudioUrl && dubAudioRef.current) {
+    lastSpokenSegRef.current = seg.index;
+
+    // Mode A: Real HTML5 MP3 audio playback (crystal clear, works on every OS/browser!)
+    if (seg.audioDataUrl && dubAudioRef.current) {
       const audio = dubAudioRef.current;
-      if (Math.abs(audio.currentTime - currentTime) > 0.65) {
-        audio.currentTime = Math.max(0, currentTime);
-      }
-      if (audio.paused) {
-        audio.play().catch(() => {});
-      }
+      dubPlayingRef.current = true;
+      audio.src = seg.audioDataUrl;
+      audio.playbackRate = Math.min(1.5, Math.max(0.75, clip.dubbingSpeed ?? 1.05));
+      audio.volume = 1.0;
+      audio.onended = () => {
+        dubPlayingRef.current = false;
+        const queued = pendingDubIdxRef.current;
+        pendingDubIdxRef.current = null;
+        if (queued !== null && queued > seg.index) {
+          playDubbingSegment(queued);
+        }
+      };
+      audio.onerror = () => {
+        dubPlayingRef.current = false;
+      };
+      audio.play().catch(() => {
+        dubPlayingRef.current = false;
+      });
       return;
     }
 
-    // Mode B: Instant Browser Neural SpeechSynthesis synced per segment
+    // Mode B: Fallback browser SpeechSynthesis (never interrupts an active utterance abruptly)
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    const seg = dubbingSegments.find(
-      (s) => currentTime >= s.start - 0.08 && currentTime <= s.end + 0.35
-    );
-    if (!seg || seg.index === lastSpokenSegRef.current) return;
-
-    lastSpokenSegRef.current = seg.index;
     const synth = window.speechSynthesis;
-    synth.cancel();
-
     const utter = new SpeechSynthesisUtterance(seg.text);
     const langMeta =
       LANGUAGES.find((l) => l.code === (clip.dubbingLanguage || "vi")) || LANGUAGES[0];
@@ -415,17 +440,45 @@ export function ClipPreviewPlayer({
           /natural|neural|google|online/i.test(v.name)
       ) ||
       voices.find((v) => v.lang.toLowerCase().startsWith(langMeta.code.toLowerCase()));
-    if (matchedVoice) {
-      utter.voice = matchedVoice;
+    if (matchedVoice) utter.voice = matchedVoice;
+
+    dubPlayingRef.current = true;
+    utter.onend = () => {
+      dubPlayingRef.current = false;
+      const queued = pendingDubIdxRef.current;
+      pendingDubIdxRef.current = null;
+      if (queued !== null && queued > seg.index) {
+        playDubbingSegment(queued);
+      }
+    };
+    utter.onerror = () => {
+      dubPlayingRef.current = false;
+    };
+    synth.speak(utter);
+  };
+
+  // Real-time sentence-synced AI Dubbing trigger (smooth queuing, never cuts off mid-word)
+  useEffect(() => {
+    if (!playing || !clip.dubbingEnabled || muted || dubbingSegments.length === 0) return;
+
+    const seg = dubbingSegments.find(
+      (s) => currentTime >= s.start - 0.1 && currentTime <= s.end + 0.4
+    );
+    if (!seg || seg.index === lastSpokenSegRef.current) return;
+
+    if (dubPlayingRef.current) {
+      // Queue next sentence seamlessly so current sentence finishes cleanly
+      pendingDubIdxRef.current = seg.index;
+      return;
     }
 
-    synth.speak(utter);
+    playDubbingSegment(seg.index);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     playing,
     muted,
     currentTime,
     clip.dubbingEnabled,
-    clip.dubbingAudioUrl,
     clip.dubbingLanguage,
     clip.dubbingVoice,
     clip.dubbingSpeed,
@@ -1079,9 +1132,7 @@ export function ClipPreviewPlayer({
               </span>
             )}
           </div>
-          {clip.dubbingAudioUrl && (
-            <audio ref={dubAudioRef} src={clip.dubbingAudioUrl} preload="auto" className="hidden" />
-          )}
+          <audio ref={dubAudioRef} preload="auto" className="hidden" />
 
           <div className="flex items-center gap-2 text-[11px]">
             {selectedMusic.id !== "none" ? (

@@ -134,77 +134,153 @@ function parseSrv3WordLevelXml(xml: string): AbsoluteTranscriptWord[] {
 }
 
 /**
- * Fetches real word-level timestamped transcript directly from YouTube via Innertube Android API.
+ * Fetches real word-level timestamped transcript directly from YouTube.
+ * Tries multiple clients (Android Innertube -> iOS Innertube -> Watch Page HTML -> Direct TimedText)
+ * so extraction remains reliable on both residential and datacenter (Vercel) IPs.
  */
 export async function fetchRealYouTubeTranscript(
   videoId: string,
   preferredLanguage = "en"
 ): Promise<RealYouTubeTranscriptResult | null> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
+  const innertubeClients = [
+    {
+      clientName: "ANDROID",
+      clientVersion: "20.10.38",
+      userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+    },
+    {
+      clientName: "IOS",
+      clientVersion: "20.10.4",
+      userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    },
+  ];
 
-    const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: "ANDROID",
-            clientVersion: "20.10.38",
-            hl: preferredLanguage || "en",
-          },
+  let tracks: Array<{ baseUrl?: string; languageCode?: string; kind?: string }> = [];
+  let videoTitle: string | undefined;
+  let rawDur = 0;
+
+  // Attempt 1 & 2: Innertube Android & iOS clients
+  for (const client of innertubeClients) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      const playerRes = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": client.userAgent,
+          "Accept-Language": `${preferredLanguage || "en"},en;q=0.9`,
         },
-        videoId,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: client.clientName,
+              clientVersion: client.clientVersion,
+              hl: preferredLanguage || "en",
+            },
+          },
+          videoId,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
 
-    if (!playerRes.ok) return null;
-    const playerJson = await playerRes.json();
+      if (playerRes.ok) {
+        const playerJson = await playerRes.json();
+        const found = playerJson?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+        if (found.length > 0) {
+          tracks = found;
+          videoTitle = playerJson?.videoDetails?.title;
+          rawDur = parseInt(playerJson?.videoDetails?.lengthSeconds || "0", 10);
+          break;
+        }
+      }
+    } catch {
+      // Try next client
+    }
+  }
 
-    const tracks: Array<{ baseUrl?: string; languageCode?: string; kind?: string }> =
-      playerJson?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-    if (tracks.length === 0) return null;
+  // Attempt 3: Watch page HTML captionTracks extraction
+  if (tracks.length === 0) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      const htmlRes = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (htmlRes.ok) {
+        const html = await htmlRes.text();
+        const trackMatch = html.match(/"captionTracks":(\[[\s\S]*?\])/);
+        if (trackMatch) {
+          tracks = JSON.parse(trackMatch[1]);
+        }
+        const durMatch = html.match(/"lengthSeconds":"(\d+)"/);
+        if (durMatch) rawDur = parseInt(durMatch[1], 10);
+      }
+    } catch {
+      // Try direct timedtext fallback below
+    }
+  }
 
-    // Pick best caption track: manual preferredLang > any preferredLang > manual en > any en > first track
+  // Pick best track and fetch XML
+  const candidateUrls: Array<{ url: string; lang: string }> = [];
+  if (tracks.length > 0) {
     const picked =
       tracks.find((t) => t.languageCode === preferredLanguage && t.kind !== "asr") ||
       tracks.find((t) => t.languageCode === preferredLanguage) ||
       tracks.find((t) => t.languageCode?.startsWith("en") && t.kind !== "asr") ||
       tracks.find((t) => t.languageCode?.startsWith("en")) ||
       tracks[0];
-
-    if (!picked?.baseUrl) return null;
-
-    const xmlRes = await fetch(picked.baseUrl, {
-      headers: {
-        "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
-      },
-    });
-    if (!xmlRes.ok) return null;
-
-    const xml = await xmlRes.text();
-    const words = parseSrv3WordLevelXml(xml);
-    if (words.length < 10) return null;
-
-    const rawDur = parseInt(playerJson?.videoDetails?.lengthSeconds || "0", 10);
-    const durationSeconds = rawDur > 0 ? rawDur : Math.ceil(words[words.length - 1].end + 2);
-
-    return {
-      videoId,
-      title: playerJson?.videoDetails?.title,
-      durationSeconds,
-      language: picked.languageCode || "en",
-      words,
-    };
-  } catch {
-    return null;
+    if (picked?.baseUrl) {
+      candidateUrls.push({ url: picked.baseUrl, lang: picked.languageCode || "en" });
+    }
   }
+
+  // Attempt 4: Direct timedtext endpoints (manual & auto-generated ASR)
+  candidateUrls.push(
+    { url: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=${preferredLanguage || "en"}&fmt=srv3`, lang: preferredLanguage || "en" },
+    { url: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=en&fmt=srv3`, lang: "en" },
+    { url: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=en&kind=asr&fmt=srv3`, lang: "en" },
+    { url: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=vi&kind=asr&fmt=srv3`, lang: "vi" }
+  );
+
+  for (const cand of candidateUrls) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      const xmlRes = await fetch(cand.url, {
+        headers: {
+          "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!xmlRes.ok) continue;
+      const xml = await xmlRes.text();
+      if (!xml || xml.length < 40) continue;
+      const words = parseSrv3WordLevelXml(xml);
+      if (words.length >= 10) {
+        const durationSeconds = rawDur > 0 ? rawDur : Math.ceil(words[words.length - 1].end + 2);
+        return {
+          videoId,
+          title: videoTitle,
+          durationSeconds,
+          language: cand.lang,
+          words,
+        };
+      }
+    } catch {
+      // Try next URL
+    }
+  }
+
+  return null;
 }
 
 const HOOK_KEYWORDS = [
