@@ -87,6 +87,7 @@ function ProjectEditorContent() {
   const [regeneratingHook, setRegeneratingHook] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [syncingTranscript, setSyncingTranscript] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [generatingDub, setGeneratingDub] = useState(false);
   const [dubScriptDraft, setDubScriptDraft] = useState("");
   const [browserVoices, setBrowserVoices] = useState<Array<{ name: string; lang: string }>>([]);
@@ -225,8 +226,11 @@ function ProjectEditorContent() {
     try {
       const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "regenerate_hook" }),
+        headers: { "Content-Type": "application/json", ...getApiKeyHeaders() },
+        body: JSON.stringify({
+          action: "regenerate_hook",
+          clipSnapshot: activeClip,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed");
@@ -252,7 +256,11 @@ function ProjectEditorContent() {
       const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getApiKeyHeaders() },
-        body: JSON.stringify({ action: "translate_captions", targetLanguage }),
+        body: JSON.stringify({
+          action: "translate_captions",
+          targetLanguage,
+          clipSnapshot: activeClip,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Translation failed");
@@ -281,6 +289,7 @@ function ProjectEditorContent() {
   const handleSyncRealTranscript = async () => {
     if (!activeClip) return;
     setSyncingTranscript(true);
+    setSyncError(null);
     try {
       const resolvedSourceUrl =
         project?.sourceUrl ||
@@ -291,6 +300,9 @@ function ProjectEditorContent() {
         body: JSON.stringify({
           action: "sync_youtube_transcript",
           sourceUrl: resolvedSourceUrl,
+          projectTitle: project?.title,
+          allClipIds: clips.map((c) => c.id),
+          clipSnapshot: activeClip,
         }),
       });
       const data = await res.json();
@@ -298,7 +310,9 @@ function ProjectEditorContent() {
         if (data.needsApiKey) {
           setApiKeysOpen(true);
         }
-        throw new Error(data.error || "Sync failed");
+        const msg = data.error || "Sync failed";
+        setSyncError(msg);
+        throw new Error(msg);
       }
       if (Array.isArray(data.clips) && data.clips.length > 0) {
         setClips(data.clips);
@@ -307,6 +321,7 @@ function ProjectEditorContent() {
         setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
         setCurrentTime(0);
       }
+      setSyncError(null);
       const engineName =
         data.engine === "gemini-video"
           ? "Gemini Video AI"
@@ -319,9 +334,11 @@ function ProjectEditorContent() {
         variant: "success",
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : "Video này có thể đang tắt phụ đề.";
+      setSyncError(msg);
       toast({
         title: "Không thể lấy phụ đề từ YouTube",
-        description: err instanceof Error ? err.message : "Video này có thể đang tắt phụ đề.",
+        description: msg,
         variant: "error",
       });
     } finally {
@@ -349,12 +366,23 @@ function ProjectEditorContent() {
           syncCaptions: true,
           forceRetranslate: opts?.forceRetranslate ?? false,
           customScript: opts?.customScript,
+          clipSnapshot: {
+            projectId: activeClip.projectId,
+            title: activeClip.title,
+            startSeconds: activeClip.startSeconds,
+            endSeconds: activeClip.endSeconds,
+            transcriptWords: activeClip.transcriptWords,
+            transcriptSource: activeClip.transcriptSource,
+            translatedWords: activeClip.translatedWords,
+          },
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Dubbing failed");
       if (data.clip) {
-        setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
+        setClips((prev) =>
+          prev.map((c) => (c.id === activeClip.id ? { ...c, ...data.clip } : c))
+        );
       }
       if (typeof data.script === "string") {
         setDubScriptDraft(data.script);
@@ -898,6 +926,11 @@ function ProjectEditorContent() {
                           Thử Sync Lại
                         </Button>
                       </div>
+                      {syncError && (
+                        <p className="text-[11px] font-mono text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-lg p-2 break-words">
+                          Chi tiết lỗi: {syncError}
+                        </p>
+                      )}
                     </div>
                   )}
 

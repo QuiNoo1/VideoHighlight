@@ -556,18 +556,18 @@ export async function extractViralClipsWithGeminiYouTube(params: {
   error?: string;
 }> {
   const youtubeUrl = `https://www.youtube.com/watch?v=${params.videoId}`;
-  const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+  const models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
   let lastError = "";
 
   for (const model of models) {
     try {
       const promptText = `Watch and listen carefully to this YouTube video ("${params.videoTitle}").
-Extract the 4 BEST viral short-form clip segments (each 15 to 25 seconds long) from this video with ACCURATE verbatim spoken transcripts matching the exact audio heard at those timestamps.
+Focus on the first 4 minutes (0:00 to 4:00) of the video and extract the 4 BEST viral short-form clip segments (each 15 to 25 seconds long) with ACCURATE verbatim spoken transcripts matching the exact audio heard at those timestamps.
 Return STRICT JSON ONLY (no markdown fences) in this exact schema:
 {
   "clips": [
     {
-      "title": "Short engaging clip title",
+      "title": "Short engaging clip title based on what is actually said",
       "viralityScore": 95,
       "viralityReason": "1 concise sentence explaining why this exact moment hooks viewers",
       "startSeconds": 10.0,
@@ -575,20 +575,22 @@ Return STRICT JSON ONLY (no markdown fences) in this exact schema:
       "hookTitle": "Punchy hook banner (max 8 words)",
       "hookCta": "Short CTA (max 5 words)",
       "segments": [
-        { "start": 0.0, "end": 3.5, "text": "exact verbatim spoken words during seconds 0.0 to 3.5 of this clip" },
-        { "start": 3.5, "end": 7.2, "text": "next exact spoken sentence" }
+        { "start": 0.0, "end": 3.2, "text": "exact verbatim spoken words heard from 0.0s to 3.2s of this clip" },
+        { "start": 3.2, "end": 6.8, "text": "next exact spoken sentence" }
       ]
     }
   ]
 }
 RULES:
 - "start" and "end" inside "segments" MUST be relative to "startSeconds" (starting from 0.0 up to endSeconds - startSeconds).
-- Every word in "segments" MUST be the REAL verbatim speech heard in the video in its original spoken language (${params.sourceLanguage || "auto-detect"}). Do NOT invent placeholder text.`;
+- Every word in "segments" MUST be the REAL verbatim speech heard in the video in its original spoken language (${params.sourceLanguage || "auto-detect"}). Do NOT invent generic placeholder text.`;
 
+      // Use "video/mp4" mimeType without v1beta-only videoMetadata so BOTH Vertex AI Express (AQ.*)
+      // and Gemini Developer API (AIza*) accept the YouTube URL cleanly!
       const result = await callGeminiGenerateContent({
         apiKey: params.geminiApiKey,
         model,
-        timeoutMs: 36000,
+        timeoutMs: 40000,
         body: {
           contents: [
             {
@@ -596,12 +598,8 @@ RULES:
               parts: [
                 {
                   fileData: {
-                    mimeType: "video/*",
+                    mimeType: "video/mp4",
                     fileUri: youtubeUrl,
-                  },
-                  videoMetadata: {
-                    startOffset: "0s",
-                    endOffset: "240s",
                   },
                 },
                 {
@@ -612,7 +610,7 @@ RULES:
           ],
           generationConfig: {
             responseMimeType: "application/json",
-            temperature: 0.15,
+            temperature: 0.1,
           },
         },
       });

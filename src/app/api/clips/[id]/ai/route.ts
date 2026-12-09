@@ -12,9 +12,83 @@ import {
 import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import { extractYouTubeVideoId } from "@/lib/utils";
-import type { SocialPlatform } from "@/types";
+import type { ClipRecord, SocialPlatform } from "@/types";
 
 export const maxDuration = 60;
+
+function resolveOrHydrateClip(id: string, snapshot?: Partial<ClipRecord>): ClipRecord | null {
+  const db = getDb();
+  const existing = db.clips.find((c) => c.id === id);
+  if (existing) {
+    // If client sent fresher transcriptWords (e.g. from another Vercel container), honor them
+    if (Array.isArray(snapshot?.transcriptWords) && snapshot.transcriptWords.length > 0) {
+      mutateDb((state) => {
+        const t = state.clips.find((c) => c.id === id);
+        if (t) {
+          t.transcriptWords = snapshot.transcriptWords!;
+          if (snapshot.transcriptSource) t.transcriptSource = snapshot.transcriptSource;
+          if (typeof snapshot.startSeconds === "number") t.startSeconds = snapshot.startSeconds;
+          if (typeof snapshot.endSeconds === "number") t.endSeconds = snapshot.endSeconds;
+        }
+      });
+      return getDb().clips.find((c) => c.id === id) || existing;
+    }
+    return existing;
+  }
+
+  if (!snapshot) return null;
+  const nowIso = new Date().toISOString();
+  const hydrated: ClipRecord = {
+    id,
+    projectId: snapshot.projectId || "proj_hydrated",
+    title: snapshot.title || "Viral Clip",
+    viralityScore: snapshot.viralityScore || 90,
+    viralityReason: snapshot.viralityReason || "High-retention highlight",
+    startSeconds: snapshot.startSeconds ?? 0,
+    endSeconds: snapshot.endSeconds ?? 22,
+    durationSeconds: snapshot.durationSeconds ?? 22,
+    videoUrl: snapshot.videoUrl || "/media/demo-podcast.mp4",
+    exportedUrl: null,
+    thumbnailUrl: snapshot.thumbnailUrl || "/media/thumb-podcast.svg",
+    transcriptWords: snapshot.transcriptWords || [],
+    transcriptSource: snapshot.transcriptSource || "ai",
+    captionLanguage: snapshot.captionLanguage || "en",
+    translatedWords: snapshot.translatedWords || {},
+    captionTemplate: snapshot.captionTemplate || "BOLD",
+    wordByWordHighlight: snapshot.wordByWordHighlight ?? true,
+    hookTitle: snapshot.hookTitle || "Watch This Moment",
+    hookCta: snapshot.hookCta || "Follow for Part 2",
+    showHookBanner: snapshot.showHookBanner ?? true,
+    hookPosition: snapshot.hookPosition || "top",
+    aiFaceTracking: snapshot.aiFaceTracking ?? true,
+    splitScreenEnabled: snapshot.splitScreenEnabled ?? false,
+    splitScreenGameplay: snapshot.splitScreenGameplay || "subway-parkour",
+    autoZoomTransitions: snapshot.autoZoomTransitions ?? true,
+    bRollOverlay: snapshot.bRollOverlay ?? false,
+    bgMusicTrack: snapshot.bgMusicTrack || "lofi-focus",
+    bgMusicVolume: snapshot.bgMusicVolume ?? 0.22,
+    autoDucking: snapshot.autoDucking ?? true,
+    dubbingEnabled: snapshot.dubbingEnabled ?? false,
+    dubbingLanguage: snapshot.dubbingLanguage || "vi",
+    dubbingVoice: snapshot.dubbingVoice || "nova",
+    dubbingSpeed: snapshot.dubbingSpeed ?? 1.05,
+    dubbingPitch: snapshot.dubbingPitch ?? 1.0,
+    dubbingOriginalVolume: snapshot.dubbingOriginalVolume ?? 0.08,
+    dubbingAudioUrl: snapshot.dubbingAudioUrl || null,
+    dubbingSegments: snapshot.dubbingSegments || [],
+    brandKitEnabled: snapshot.brandKitEnabled ?? true,
+    brandKitId: db.brandKit.id,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  mutateDb((state) => {
+    if (!state.clips.some((c) => c.id === id)) {
+      state.clips.push(hydrated);
+    }
+  });
+  return hydrated;
+}
 
 export async function POST(
   request: Request,
@@ -24,13 +98,14 @@ export async function POST(
   const keys = resolveRuntimeApiKeys(request);
   const body = await request.json();
   const action = body.action as string;
+  const clipSnapshot = body.clipSnapshot as Partial<ClipRecord> | undefined;
 
-  const db = getDb();
-  const clip = db.clips.find((c) => c.id === id);
+  const clip = resolveOrHydrateClip(id, clipSnapshot);
   if (!clip) {
     return NextResponse.json({ error: "Clip not found" }, { status: 404 });
   }
 
+  const db = getDb();
   const transcriptText = clip.transcriptWords.map((w) => w.word).join(" ");
 
   if (action === "regenerate_hook") {
@@ -51,7 +126,7 @@ export async function POST(
     });
 
     return NextResponse.json({
-      clip: updated,
+      clip: updated || { ...clip, hookTitle: result.hookTitle, hookCta: result.hookCta },
       viralityTip: result.viralityTip,
     });
   }
@@ -80,7 +155,11 @@ export async function POST(
     });
 
     return NextResponse.json({
-      clip: updated,
+      clip: updated || {
+        ...clip,
+        captionLanguage: targetLanguage,
+        translatedWords: { ...(clip.translatedWords || {}), [targetLanguage]: translated.words },
+      },
       language: targetLanguage,
       engine: translated.engine,
       words: translated.words,
@@ -123,13 +202,12 @@ export async function POST(
     let geminiErrorDetail = "";
 
     // On Vercel with Gemini key (and no Supadata key), call Gemini Video-Native FIRST
-    // so we don't waste seconds on YouTube endpoints blocked on datacenter IPs.
     if (process.env.VERCEL && keys.geminiApiKey && !keys.supadataApiKey) {
       sourceEngine = "gemini-video";
       const gemRes = await extractViralClipsWithGeminiYouTube({
         videoId: ytId,
         geminiApiKey: keys.geminiApiKey,
-        videoTitle: project?.title || "YouTube Video",
+        videoTitle: (body.projectTitle as string) || project?.title || "YouTube Video",
         sourceLanguage: project?.sourceLanguage,
       });
       freshClips = gemRes.clips;
@@ -155,7 +233,7 @@ export async function POST(
       const gemRes = await extractViralClipsWithGeminiYouTube({
         videoId: ytId,
         geminiApiKey: keys.geminiApiKey,
-        videoTitle: project?.title || "YouTube Video",
+        videoTitle: (body.projectTitle as string) || project?.title || "YouTube Video",
         sourceLanguage: project?.sourceLanguage,
       });
       freshClips = gemRes.clips;
@@ -174,31 +252,65 @@ export async function POST(
       );
     }
 
+    const clientClipIds = Array.isArray(body.allClipIds) ? (body.allClipIds as string[]) : [];
+
     const updated = mutateDb((state) => {
-      const projectClips = state.clips
+      let projectClips = state.clips
         .filter((c) => c.projectId === clip.projectId)
         .sort((a, b) => b.viralityScore - a.viralityScore);
 
-      let activeUpdated = null;
-      projectClips.forEach((existingClip, idx) => {
-        const fresh = freshClips[idx % freshClips.length];
-        if (!fresh) return;
-        existingClip.startSeconds = fresh.startSeconds;
-        existingClip.endSeconds = fresh.endSeconds;
-        existingClip.durationSeconds = Number((fresh.endSeconds - fresh.startSeconds).toFixed(1));
-        existingClip.transcriptWords = fresh.transcriptWords;
-        existingClip.transcriptSource = "youtube";
-        existingClip.translatedWords = {};
-        existingClip.dubbingSegments = [];
-        existingClip.dubbingAudioUrl = null;
-        existingClip.captionLanguage = "en";
-        existingClip.title = fresh.title;
-        existingClip.hookTitle = fresh.hookTitle;
-        existingClip.viralityScore = fresh.viralityScore;
-        existingClip.viralityReason = fresh.viralityReason;
-        existingClip.updatedAt = new Date().toISOString();
-        if (existingClip.id === id) activeUpdated = existingClip;
-      });
+      // If this container only had the single hydrated clip, build the full 4-clip list cleanly
+      if (projectClips.length < freshClips.length) {
+        const nowIso = new Date().toISOString();
+        const rebuilt: ClipRecord[] = freshClips.map((fresh, idx) => {
+          const existingId =
+            idx === 0 ? clip.id : clientClipIds[idx] || projectClips[idx]?.id || `${clip.id}_${idx}`;
+          const base = projectClips.find((c) => c.id === existingId) || clip;
+          return {
+            ...base,
+            id: existingId,
+            title: fresh.title,
+            viralityScore: fresh.viralityScore,
+            viralityReason: fresh.viralityReason,
+            startSeconds: fresh.startSeconds,
+            endSeconds: fresh.endSeconds,
+            durationSeconds: Number((fresh.endSeconds - fresh.startSeconds).toFixed(1)),
+            transcriptWords: fresh.transcriptWords,
+            transcriptSource: "youtube",
+            translatedWords: {},
+            dubbingSegments: [],
+            dubbingAudioUrl: null,
+            captionLanguage: "en",
+            hookTitle: fresh.hookTitle,
+            hookCta: fresh.hookCta,
+            updatedAt: nowIso,
+          };
+        });
+        state.clips = state.clips.filter((c) => c.projectId !== clip.projectId);
+        state.clips.push(...rebuilt);
+        projectClips = rebuilt;
+      } else {
+        projectClips.forEach((existingClip, idx) => {
+          const fresh = freshClips[idx % freshClips.length];
+          if (!fresh) return;
+          existingClip.startSeconds = fresh.startSeconds;
+          existingClip.endSeconds = fresh.endSeconds;
+          existingClip.durationSeconds = Number((fresh.endSeconds - fresh.startSeconds).toFixed(1));
+          existingClip.transcriptWords = fresh.transcriptWords;
+          existingClip.transcriptSource = "youtube";
+          existingClip.translatedWords = {};
+          existingClip.dubbingSegments = [];
+          existingClip.dubbingAudioUrl = null;
+          existingClip.captionLanguage = "en";
+          existingClip.title = fresh.title;
+          existingClip.hookTitle = fresh.hookTitle;
+          existingClip.viralityScore = fresh.viralityScore;
+          existingClip.viralityReason = fresh.viralityReason;
+          existingClip.updatedAt = new Date().toISOString();
+        });
+      }
+
+      const activeUpdated = projectClips.find((c) => c.id === id) || projectClips[0];
       return { activeUpdated, allClips: projectClips };
     });
 
@@ -206,7 +318,7 @@ export async function POST(
       clip: updated.activeUpdated,
       clips: updated.allClips,
       engine: sourceEngine,
-      wordCount: freshClips[0].transcriptWords.length,
+      wordCount: updated.activeUpdated?.transcriptWords.length || freshClips[0].transcriptWords.length,
     });
   }
 

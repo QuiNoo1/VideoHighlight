@@ -236,6 +236,7 @@ export async function POST(
       syncCaptions = true,
       forceRetranslate = false,
       customScript,
+      clipSnapshot,
     } = body as {
       targetLanguage?: string;
       voice?: string;
@@ -245,31 +246,50 @@ export async function POST(
       syncCaptions?: boolean;
       forceRetranslate?: boolean;
       customScript?: string;
+      clipSnapshot?: {
+        projectId?: string;
+        title?: string;
+        startSeconds?: number;
+        endSeconds?: number;
+        transcriptWords?: TranscriptWord[];
+        transcriptSource?: "youtube" | "ai" | "manual";
+        translatedWords?: Record<string, TranscriptWord[]>;
+      };
     };
 
     const db = getDb();
-    const clip = db.clips.find((c) => c.id === id);
-    if (!clip) {
+    let clip = db.clips.find((c) => c.id === id);
+
+    // Stateless Vercel resilience: always honor client's latest transcriptWords if container changed
+    const effectiveTranscriptWords =
+      Array.isArray(clipSnapshot?.transcriptWords) && clipSnapshot.transcriptWords.length > 0
+        ? clipSnapshot.transcriptWords
+        : clip?.transcriptWords || [];
+
+    if (!clip && effectiveTranscriptWords.length === 0 && !customScript) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
 
-    const totalDur = Math.max(5, clip.endSeconds - clip.startSeconds);
+    const startSec = clipSnapshot?.startSeconds ?? clip?.startSeconds ?? 0;
+    const endSec = clipSnapshot?.endSeconds ?? clip?.endSeconds ?? 22;
+    const totalDur = Math.max(5, endSec - startSec);
 
     // 1. Resolve accurate words for targetLanguage using context-aware AI translation
-    let dubbedWords: TranscriptWord[] = clip.transcriptWords;
+    let dubbedWords: TranscriptWord[] = effectiveTranscriptWords;
     let translationEngine = "original";
 
     if (typeof customScript === "string" && customScript.trim().length > 0) {
       dubbedWords = buildWordsFromCustomScript(customScript, totalDur, targetLanguage);
       translationEngine = "custom";
     } else if (targetLanguage !== "en") {
-      const cached = !forceRetranslate ? clip.translatedWords?.[targetLanguage] : undefined;
+      const existingTranslated = clipSnapshot?.translatedWords || clip?.translatedWords;
+      const cached = !forceRetranslate ? existingTranslated?.[targetLanguage] : undefined;
       if (cached && cached.length > 0) {
         dubbedWords = cached;
         translationEngine = "cached";
       } else {
         const translated = await translateCaptionsWithAI({
-          words: clip.transcriptWords,
+          words: effectiveTranscriptWords,
           targetLanguage,
           sourceLanguage: "en",
           keys,
@@ -325,6 +345,9 @@ export async function POST(
     const updatedClip = mutateDb((state) => {
       const target = state.clips.find((c) => c.id === id);
       if (!target) return null;
+      if (effectiveTranscriptWords.length > 0) {
+        target.transcriptWords = effectiveTranscriptWords;
+      }
       target.dubbingEnabled = true;
       target.dubbingLanguage = targetLanguage;
       target.dubbingVoice = voice;
@@ -348,8 +371,30 @@ export async function POST(
       return target;
     });
 
+    const fallbackResponseClip = updatedClip || {
+      ...(clip || {}),
+      id,
+      transcriptWords: effectiveTranscriptWords,
+      dubbingEnabled: true,
+      dubbingLanguage: targetLanguage,
+      dubbingVoice: voice,
+      dubbingSpeed: speed,
+      dubbingPitch: pitch,
+      dubbingOriginalVolume: originalVolume,
+      dubbingSegments,
+      dubbingAudioUrl: dubbingSegments[0]?.audioDataUrl || null,
+      captionLanguage: syncCaptions ? targetLanguage : clip?.captionLanguage || "en",
+      translatedWords:
+        targetLanguage !== "en"
+          ? {
+              ...(clipSnapshot?.translatedWords || clip?.translatedWords || {}),
+              [targetLanguage]: dubbedWords,
+            }
+          : clipSnapshot?.translatedWords || clip?.translatedWords || {},
+    };
+
     return NextResponse.json({
-      clip: updatedClip,
+      clip: fallbackResponseClip,
       engine: primaryEngine,
       translationEngine,
       segmentCount: dubbingSegments.length,
