@@ -14,10 +14,21 @@ export async function POST(request: Request) {
     }
 
     if (provider === "gemini") {
-      const res = await fetch(
+      // Support both classic AIza... keys and new Google AI Studio AQ.... auth keys
+      const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+        headers: { "x-goog-api-key": key },
+      });
+      if (res.ok) {
+        return NextResponse.json({
+          ok: true,
+          message: "Gemini API Key hợp lệ! Sẵn sàng nghe YouTube, dịch chuẩn ngữ cảnh & lồng tiếng.",
+        });
+      }
+      // Fallback: also test with query param in case key type expects ?key=
+      const res2 = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
       );
-      if (res.ok) {
+      if (res2.ok) {
         return NextResponse.json({
           ok: true,
           message: "Gemini API Key hợp lệ! Sẵn sàng nghe YouTube, dịch chuẩn ngữ cảnh & lồng tiếng.",

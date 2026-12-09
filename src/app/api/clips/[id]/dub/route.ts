@@ -120,12 +120,13 @@ async function synthesizeSegmentAudio(params: {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 14000);
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(
-          params.keys.geminiApiKey
-        )}`,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": params.keys.geminiApiKey,
+          },
           body: JSON.stringify({
             contents: [
               {

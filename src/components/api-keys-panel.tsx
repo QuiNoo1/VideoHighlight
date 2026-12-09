@@ -40,7 +40,7 @@ const PROVIDERS: Array<{
     badge: "Khuyên dùng · 1 Key làm cả 3",
     badgeClass: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
     desc: "1 key miễn phí xử lý trọn gói: đọc video YouTube lấy Transcript thật (xuyên chặn IP Vercel) + dịch chuẩn ngữ cảnh 100% + lồng tiếng Gemini Studio TTS.",
-    placeholder: "AIzaSy...",
+    placeholder: "AIzaSy... hoặc AQ....",
     getKeyUrl: "https://aistudio.google.com/apikey",
     getKeyLabel: "Lấy Gemini Key miễn phí",
   },
