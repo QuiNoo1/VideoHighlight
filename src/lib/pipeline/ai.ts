@@ -602,7 +602,11 @@ ${JSON.stringify(sentences)}`;
           | Array<{ content?: { parts?: Array<{ text?: string }> } }>
           | undefined;
         const raw = candidates?.[0]?.content?.parts?.[0]?.text || "";
-        const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const jsonMatch = raw.match(/\{[\s\S]*\}/);
+        const cleaned = (jsonMatch ? jsonMatch[0] : raw)
+          .replace(/^```json\s*/i, "")
+          .replace(/```$/i, "")
+          .trim();
         const parsed = JSON.parse(cleaned) as { translations?: string[] };
         if (
           Array.isArray(parsed.translations) &&

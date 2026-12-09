@@ -684,7 +684,7 @@ export function ClipPreviewPlayer({
           {/* Main Speaker Video Pane */}
           <div
             className={cn(
-              "relative w-full overflow-hidden transition-all duration-300 bg-black flex items-center justify-center",
+              "relative w-full overflow-hidden isolate [clip-path:inset(0)] transition-all duration-300 bg-black flex items-center justify-center",
               clip.splitScreenEnabled && aspectRatio === "9:16" ? "h-1/2" : "h-full"
             )}
           >

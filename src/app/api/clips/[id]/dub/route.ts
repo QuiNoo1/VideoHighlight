@@ -33,9 +33,11 @@ async function synthesizeSegmentAudio(params: {
   voice: string;
   speed: number;
   keys: RuntimeApiKeys;
+  allowGeminiTts: boolean;
 }): Promise<{
   audioDataUrl: string | null;
   engine: "elevenlabs" | "openai-tts" | "gemini-tts" | "neural-mp3" | "browser";
+  geminiTtsFailed?: boolean;
 }> {
   const cleanText = params.text.replace(/\s+/g, " ").trim();
   if (!cleanText) return { audioDataUrl: null, engine: "browser" };
@@ -120,13 +122,18 @@ async function synthesizeSegmentAudio(params: {
     }
   }
 
-  // 3. Gemini 2.5 Flash Preview TTS (studio voiceover supporting both AIza & AQ.* keys!)
-  if (params.keys.geminiApiKey) {
+  // 3. Gemini 2.5 Flash Preview TTS (only on classic AIza developer keys; AQ.* Vertex Express skips directly to fast Neural MP3 to prevent 60s timeouts!)
+  let geminiTtsFailed = false;
+  if (
+    params.allowGeminiTts &&
+    params.keys.geminiApiKey &&
+    !params.keys.geminiApiKey.startsWith("AQ.")
+  ) {
     const geminiVoice = GEMINI_VOICE_MAP[params.voice] || "Kore";
     const ttsRes = await callGeminiGenerateContent({
       apiKey: params.keys.geminiApiKey,
       model: "gemini-2.5-flash-preview-tts",
-      timeoutMs: 16000,
+      timeoutMs: 8000,
       body: {
         contents: [
           {
@@ -162,9 +169,10 @@ async function synthesizeSegmentAudio(params: {
         return { audioDataUrl: dataUrl, engine: "gemini-tts" };
       }
     }
+    geminiTtsFailed = true;
   }
 
-  // 4. Free Neural MP3 fallback (works without any API key)
+  // 4. Free Neural MP3 fallback (fast ~0.3s, works for Vietnamese/English/Japanese/Korean on every server)
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -189,6 +197,7 @@ async function synthesizeSegmentAudio(params: {
         return {
           audioDataUrl: `data:audio/mpeg;base64,${buf.toString("base64")}`,
           engine: "neural-mp3",
+          geminiTtsFailed,
         };
       }
     }
@@ -196,7 +205,7 @@ async function synthesizeSegmentAudio(params: {
     // Fall back to browser speechSynthesis
   }
 
-  return { audioDataUrl: null, engine: "browser" };
+  return { audioDataUrl: null, engine: "browser", geminiTtsFailed };
 }
 
 function buildWordsFromCustomScript(
@@ -304,10 +313,11 @@ export async function POST(
     let primaryEngine: "elevenlabs" | "openai-tts" | "gemini-tts" | "neural-mp3" | "browser" =
       "browser";
 
-    // Limit concurrency to 3 for ElevenLabs/Gemini rate limits while staying fast
+    // Limit concurrency to 4 while skipping broken Gemini TTS after first failure
+    let allowGeminiTts = Boolean(keys.geminiApiKey && !keys.geminiApiKey.startsWith("AQ."));
     const dubbingSegments: DubbingSegment[] = [];
-    for (let i = 0; i < sentences.length; i += 3) {
-      const batch = sentences.slice(i, i + 3);
+    for (let i = 0; i < sentences.length; i += 4) {
+      const batch = sentences.slice(i, i + 4);
       const batchRes = await Promise.all(
         batch.map(async (seg) => {
           const tts = await synthesizeSegmentAudio({
@@ -316,7 +326,9 @@ export async function POST(
             voice,
             speed,
             keys,
+            allowGeminiTts,
           });
+          if (tts.geminiTtsFailed) allowGeminiTts = false;
           if (tts.engine === "elevenlabs") primaryEngine = "elevenlabs";
           else if (tts.engine === "openai-tts" && primaryEngine !== "elevenlabs") {
             primaryEngine = "openai-tts";

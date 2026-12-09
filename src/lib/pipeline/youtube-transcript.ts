@@ -629,7 +629,11 @@ RULES:
         continue;
       }
 
-      const cleanedJson = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+      const rawMatch = rawText.match(/\{[\s\S]*\}/);
+      const cleanedJson = (rawMatch ? rawMatch[0] : rawText)
+        .replace(/^```json\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
       const parsed = JSON.parse(cleanedJson) as {
         clips?: Array<{
           title: string;

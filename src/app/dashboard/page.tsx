@@ -98,7 +98,7 @@ export default function DashboardPage() {
     fetchProjects();
   }, [fetchProjects]);
 
-  // Poll /api/projects/[id]/status for every active background job
+  // Poll /api/projects/[id]/status sequentially (never overlap requests so Gemini/AI is only called ONCE!)
   const activeProjects = useMemo(
     () => projects.filter((p) => p.status !== "READY" && p.status !== "FAILED"),
     [projects]
@@ -107,7 +107,11 @@ export default function DashboardPage() {
   useEffect(() => {
     if (activeProjects.length === 0) return;
 
-    const interval = setInterval(async () => {
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
       const updates = await Promise.all(
         activeProjects.map(async (proj) => {
           try {
@@ -130,6 +134,8 @@ export default function DashboardPage() {
           }
         })
       );
+
+      if (cancelled) return;
 
       let anyFinished = false;
       setProjects((prev) =>
@@ -157,9 +163,17 @@ export default function DashboardPage() {
           variant: "success",
         });
       }
-    }, 1000);
 
-    return () => clearInterval(interval);
+      if (!cancelled) {
+        timerId = setTimeout(pollOnce, 1800);
+      }
+    };
+
+    timerId = setTimeout(pollOnce, 1400);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [activeProjects, toast]);
 
   const handleQuickUrl = async (e: React.FormEvent) => {
