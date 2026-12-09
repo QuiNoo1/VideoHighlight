@@ -5,6 +5,8 @@ import { getDb, mutateDb } from "@/lib/store";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectSourceType } from "@/types";
 
+export const maxDuration = 60;
+
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }

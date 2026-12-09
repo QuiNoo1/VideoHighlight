@@ -14,6 +14,8 @@ import { getDb, mutateDb } from "@/lib/store";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { SocialPlatform } from "@/types";
 
+export const maxDuration = 60;
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
@@ -118,35 +120,55 @@ export async function POST(
       transcriptWords: typeof clip.transcriptWords;
     }> = [];
     let sourceEngine: "supadata" | "youtube-xml" | "gemini-video" = "youtube-xml";
+    let geminiErrorDetail = "";
 
-    // 1. Try Supadata / Direct YouTube XML first
-    const real = await fetchRealYouTubeTranscript(ytId, project?.sourceLanguage || "en", keys);
-    if (real && real.words.length >= 10) {
-      sourceEngine = keys.supadataApiKey ? "supadata" : "youtube-xml";
-      freshClips = extractViralClipsFromRealTranscript({
-        words: real.words,
-        durationSeconds: real.durationSeconds,
-        videoTitle: real.title || project?.title || "YouTube Video",
-      });
-    }
-
-    // 2. Fallback to Gemini Video-Native YouTube Understanding (immune to Vercel datacenter IP blocks!)
-    if (freshClips.length === 0 && keys.geminiApiKey) {
+    // On Vercel with Gemini key (and no Supadata key), call Gemini Video-Native FIRST
+    // so we don't waste seconds on YouTube endpoints blocked on datacenter IPs.
+    if (process.env.VERCEL && keys.geminiApiKey && !keys.supadataApiKey) {
       sourceEngine = "gemini-video";
-      freshClips = await extractViralClipsWithGeminiYouTube({
+      const gemRes = await extractViralClipsWithGeminiYouTube({
         videoId: ytId,
         geminiApiKey: keys.geminiApiKey,
         videoTitle: project?.title || "YouTube Video",
         sourceLanguage: project?.sourceLanguage,
       });
+      freshClips = gemRes.clips;
+      if (gemRes.error) geminiErrorDetail = gemRes.error;
+    }
+
+    // 1. Try Supadata / Direct YouTube XML
+    if (freshClips.length === 0) {
+      const real = await fetchRealYouTubeTranscript(ytId, project?.sourceLanguage || "en", keys);
+      if (real && real.words.length >= 10) {
+        sourceEngine = keys.supadataApiKey ? "supadata" : "youtube-xml";
+        freshClips = extractViralClipsFromRealTranscript({
+          words: real.words,
+          durationSeconds: real.durationSeconds,
+          videoTitle: real.title || project?.title || "YouTube Video",
+        });
+      }
+    }
+
+    // 2. Fallback to Gemini Video-Native YouTube Understanding
+    if (freshClips.length === 0 && keys.geminiApiKey && !geminiErrorDetail) {
+      sourceEngine = "gemini-video";
+      const gemRes = await extractViralClipsWithGeminiYouTube({
+        videoId: ytId,
+        geminiApiKey: keys.geminiApiKey,
+        videoTitle: project?.title || "YouTube Video",
+        sourceLanguage: project?.sourceLanguage,
+      });
+      freshClips = gemRes.clips;
+      if (gemRes.error) geminiErrorDetail = gemRes.error;
     }
 
     if (freshClips.length === 0) {
       return NextResponse.json(
         {
-          error:
-            "YouTube đang chặn lấy phụ đề từ IP máy chủ Vercel. Hãy bấm nút 'API Keys' ở góc trên và dán Gemini API Key (miễn phí tại aistudio.google.com) hoặc Supadata API Key để đọc video YouTube trực tiếp 100%!",
-          needsApiKey: true,
+          error: geminiErrorDetail
+            ? `Không lấy được transcript từ Gemini: ${geminiErrorDetail}`
+            : "YouTube đang chặn lấy phụ đề từ IP máy chủ Vercel. Hãy dán Gemini API Key (miễn phí tại aistudio.google.com) hoặc Supadata API Key trong nút 'API Keys'!",
+          needsApiKey: !keys.geminiApiKey && !keys.supadataApiKey,
         },
         { status: 422 }
       );

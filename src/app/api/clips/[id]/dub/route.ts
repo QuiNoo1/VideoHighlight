@@ -1,8 +1,15 @@
 import { NextResponse } from "next/server";
 import { groupWordsIntoSentences, translateCaptionsWithAI } from "@/lib/pipeline/ai";
-import { pcm16ToWavDataUrl, resolveRuntimeApiKeys, type RuntimeApiKeys } from "@/lib/server-keys";
+import {
+  callGeminiGenerateContent,
+  pcm16ToWavDataUrl,
+  resolveRuntimeApiKeys,
+  type RuntimeApiKeys,
+} from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import type { DubbingSegment, TranscriptWord } from "@/types";
+
+export const maxDuration = 60;
 
 const ELEVENLABS_VOICE_MAP: Record<string, string> = {
   nova: "EXAVITQu4vr4xnSDxMaL", // Sarah (warm clear female)
@@ -113,56 +120,47 @@ async function synthesizeSegmentAudio(params: {
     }
   }
 
-  // 3. Gemini 2.5 Flash Preview TTS (free-tier friendly studio voiceover in 24+ languages incl. Vietnamese!)
+  // 3. Gemini 2.5 Flash Preview TTS (studio voiceover supporting both AIza & AQ.* keys!)
   if (params.keys.geminiApiKey) {
-    try {
-      const geminiVoice = GEMINI_VOICE_MAP[params.voice] || "Kore";
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14000);
-      const res = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": params.keys.geminiApiKey,
-          },
-          body: JSON.stringify({
-            contents: [
+    const geminiVoice = GEMINI_VOICE_MAP[params.voice] || "Kore";
+    const ttsRes = await callGeminiGenerateContent({
+      apiKey: params.keys.geminiApiKey,
+      model: "gemini-2.5-flash-preview-tts",
+      timeoutMs: 16000,
+      body: {
+        contents: [
+          {
+            role: "user",
+            parts: [
               {
-                parts: [
-                  {
-                    text: `Read the following short-form video narration naturally, clearly, and expressively:\n${cleanText.slice(0, 450)}`,
-                  },
-                ],
+                text: `Read the following short-form video narration naturally, clearly, and expressively:\n${cleanText.slice(0, 450)}`,
               },
             ],
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: geminiVoice },
-                },
-              },
+          },
+        ],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: geminiVoice },
             },
-          }),
-          signal: controller.signal,
-        }
-      );
-      clearTimeout(timer);
-      if (res.ok) {
-        const json = await res.json();
-        const inline = json?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (inline?.data) {
-          const mime = String(inline.mimeType || "");
-          const dataUrl = mime.includes("L16") || mime.includes("pcm")
+          },
+        },
+      },
+    });
+    if (ttsRes.ok && ttsRes.data) {
+      const candidates = ttsRes.data.candidates as
+        | Array<{ content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> } }>
+        | undefined;
+      const inline = candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      if (inline?.data) {
+        const mime = String(inline.mimeType || "");
+        const dataUrl =
+          mime.includes("L16") || mime.includes("pcm")
             ? pcm16ToWavDataUrl(inline.data, 24000, 1)
             : `data:${mime || "audio/wav"};base64,${inline.data}`;
-          return { audioDataUrl: dataUrl, engine: "gemini-tts" };
-        }
+        return { audioDataUrl: dataUrl, engine: "gemini-tts" };
       }
-    } catch {
-      // Fall through to free Neural MP3
     }
   }
 

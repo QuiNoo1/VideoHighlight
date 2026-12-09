@@ -4,7 +4,7 @@ import {
   extractViralClipsWithGeminiYouTube,
   fetchRealYouTubeTranscript,
 } from "@/lib/pipeline/youtube-transcript";
-import type { RuntimeApiKeys } from "@/lib/server-keys";
+import { callGeminiGenerateContent, type RuntimeApiKeys } from "@/lib/server-keys";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { SocialPlatform, TranscriptWord } from "@/types";
 
@@ -51,9 +51,23 @@ export async function generateViralClipsForProject(params: {
   const openAiKey = params.keys?.openAiApiKey || env.openAiApiKey;
   const geminiKey = params.keys?.geminiApiKey || env.geminiApiKey;
 
-  // 1. PRIORITY: Extract REAL word-level timestamped transcript from YouTube (Supadata / Innertube / TimedText)
+  // 1. PRIORITY: Extract REAL transcript from YouTube
   const ytId = extractYouTubeVideoId(params.sourceUrl);
   if (ytId) {
+    // On Vercel datacenter IPs, call Gemini Video-Native FIRST when geminiApiKey is set
+    // (avoids wasting 15s on datacenter-blocked YouTube endpoints and avoids Hobby 10s timeouts!)
+    if (process.env.VERCEL && geminiKey && !params.keys?.supadataApiKey) {
+      const gemRes = await extractViralClipsWithGeminiYouTube({
+        videoId: ytId,
+        geminiApiKey: geminiKey,
+        videoTitle: params.title,
+        sourceLanguage: params.sourceLanguage,
+      });
+      if (gemRes.clips.length > 0) {
+        return gemRes.clips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
+      }
+    }
+
     const realTranscript = await fetchRealYouTubeTranscript(
       ytId,
       params.sourceLanguage || "en",
@@ -72,14 +86,14 @@ export async function generateViralClipsForProject(params: {
 
     // 1B. GEMINI VIDEO-NATIVE YOUTUBE UNDERSTANDING (works 100% even on Vercel datacenter IPs!)
     if (geminiKey) {
-      const geminiClips = await extractViralClipsWithGeminiYouTube({
+      const gemRes = await extractViralClipsWithGeminiYouTube({
         videoId: ytId,
         geminiApiKey: geminiKey,
         videoTitle: params.title,
         sourceLanguage: params.sourceLanguage,
       });
-      if (geminiClips.length > 0) {
-        return geminiClips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
+      if (gemRes.clips.length > 0) {
+        return gemRes.clips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
       }
     }
   }
@@ -567,34 +581,27 @@ ${JSON.stringify(sentences)}`;
     }
   }
 
-  // 2. Try Gemini 2.5 Flash / 2.0 Flash if user provided Gemini key
+  // 2. Try Gemini 2.5 Flash / 2.0 Flash if user provided Gemini key (supports both AIza & AQ.*)
   if (geminiKey) {
     for (const model of ["gemini-2.5-flash", "gemini-2.0-flash"]) {
+      const result = await callGeminiGenerateContent({
+        apiKey: geminiKey,
+        model,
+        timeoutMs: 16000,
+        body: {
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.2,
+          },
+        },
+      });
+      if (!result.ok || !result.data) continue;
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 14000);
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": geminiKey,
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.2,
-              },
-            }),
-            signal: controller.signal,
-          }
-        );
-        clearTimeout(timer);
-        if (!res.ok) continue;
-        const json = await res.json();
-        const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        const candidates = result.data.candidates as
+          | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+          | undefined;
+        const raw = candidates?.[0]?.content?.parts?.[0]?.text || "";
         const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
         const parsed = JSON.parse(cleaned) as { translations?: string[] };
         if (

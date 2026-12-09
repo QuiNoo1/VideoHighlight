@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { callGeminiGenerateContent } from "@/lib/server-keys";
 
 export async function POST(request: Request) {
   try {
@@ -14,29 +15,22 @@ export async function POST(request: Request) {
     }
 
     if (provider === "gemini") {
-      // Support both classic AIza... keys and new Google AI Studio AQ.... auth keys
-      const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
-        headers: { "x-goog-api-key": key },
+      const testRes = await callGeminiGenerateContent({
+        apiKey: key,
+        model: "gemini-2.5-flash",
+        timeoutMs: 10000,
+        body: {
+          contents: [{ role: "user", parts: [{ text: "Reply OK" }] }],
+        },
       });
-      if (res.ok) {
+      if (testRes.ok) {
         return NextResponse.json({
           ok: true,
-          message: "Gemini API Key hợp lệ! Sẵn sàng nghe YouTube, dịch chuẩn ngữ cảnh & lồng tiếng.",
+          message: `Gemini API Key hợp lệ (${testRes.endpoint})! Sẵn sàng nghe YouTube, dịch chuẩn & lồng tiếng.`,
         });
       }
-      // Fallback: also test with query param in case key type expects ?key=
-      const res2 = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
-      );
-      if (res2.ok) {
-        return NextResponse.json({
-          ok: true,
-          message: "Gemini API Key hợp lệ! Sẵn sàng nghe YouTube, dịch chuẩn ngữ cảnh & lồng tiếng.",
-        });
-      }
-      const err = await res.json().catch(() => ({}));
       return NextResponse.json(
-        { ok: false, error: err?.error?.message || `Gemini trả về mã lỗi ${res.status}` },
+        { ok: false, error: testRes.error || "Gemini API Key không hợp lệ." },
         { status: 400 }
       );
     }

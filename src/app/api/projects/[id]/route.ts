@@ -3,6 +3,8 @@ import { advanceProjectPipelineIfNeeded } from "@/lib/queue";
 import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 
+export const maxDuration = 60;
+
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }
