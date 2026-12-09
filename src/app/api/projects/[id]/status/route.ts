@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { advanceProjectPipelineIfNeeded } from "@/lib/queue";
+import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectSourceType } from "@/types";
@@ -49,7 +50,7 @@ export async function GET(
     }
   }
 
-  await advanceProjectPipelineIfNeeded(id);
+  await advanceProjectPipelineIfNeeded(id, resolveRuntimeApiKeys(request));
   const db = getDb();
   const project = db.projects.find((p) => p.id === id);
 

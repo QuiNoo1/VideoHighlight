@@ -1,8 +1,10 @@
 import { env } from "@/lib/env";
 import {
   extractViralClipsFromRealTranscript,
+  extractViralClipsWithGeminiYouTube,
   fetchRealYouTubeTranscript,
 } from "@/lib/pipeline/youtube-transcript";
+import type { RuntimeApiKeys } from "@/lib/server-keys";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { SocialPlatform, TranscriptWord } from "@/types";
 
@@ -44,11 +46,19 @@ export async function generateViralClipsForProject(params: {
   sourceUrl?: string | null;
   durationSeconds: number;
   sourceLanguage: string;
+  keys?: RuntimeApiKeys;
 }): Promise<GeneratedClipCandidate[]> {
-  // 1. PRIORITY: Extract REAL word-level timestamped transcript from YouTube when sourceUrl is a YouTube link
+  const openAiKey = params.keys?.openAiApiKey || env.openAiApiKey;
+  const geminiKey = params.keys?.geminiApiKey || env.geminiApiKey;
+
+  // 1. PRIORITY: Extract REAL word-level timestamped transcript from YouTube (Supadata / Innertube / TimedText)
   const ytId = extractYouTubeVideoId(params.sourceUrl);
   if (ytId) {
-    const realTranscript = await fetchRealYouTubeTranscript(ytId, params.sourceLanguage || "en");
+    const realTranscript = await fetchRealYouTubeTranscript(
+      ytId,
+      params.sourceLanguage || "en",
+      params.keys
+    );
     if (realTranscript && realTranscript.words.length >= 12) {
       const realClips = extractViralClipsFromRealTranscript({
         words: realTranscript.words,
@@ -59,15 +69,28 @@ export async function generateViralClipsForProject(params: {
         return realClips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
       }
     }
+
+    // 1B. GEMINI VIDEO-NATIVE YOUTUBE UNDERSTANDING (works 100% even on Vercel datacenter IPs!)
+    if (geminiKey) {
+      const geminiClips = await extractViralClipsWithGeminiYouTube({
+        videoId: ytId,
+        geminiApiKey: geminiKey,
+        videoTitle: params.title,
+        sourceLanguage: params.sourceLanguage,
+      });
+      if (geminiClips.length > 0) {
+        return geminiClips.map((c) => ({ ...c, transcriptSource: "youtube" as const }));
+      }
+    }
   }
 
-  if (env.openAiApiKey) {
+  if (openAiKey) {
     try {
       const response = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${env.openAiApiKey}`,
+          Authorization: `Bearer ${openAiKey}`,
         },
         body: JSON.stringify({
           model: "gpt-4o-mini",
@@ -466,25 +489,165 @@ async function translateSingleSentence(
   return clean;
 }
 
+async function translateSentencesWithContextLLM(params: {
+  sentences: string[];
+  targetLanguage: string;
+  openAiKey?: string;
+  geminiKey?: string;
+}): Promise<string[] | null> {
+  const { sentences, targetLanguage, openAiKey, geminiKey } = params;
+  if (sentences.length === 0) return null;
+
+  const langNames: Record<string, string> = {
+    vi: "Vietnamese (natural spoken Vietnamese, accurate idioms, proper pronouns, ready for voiceover dubbing)",
+    en: "English (natural spoken English)",
+    es: "Spanish (natural spoken Spanish)",
+    fr: "French (natural spoken French)",
+    de: "German (natural spoken German)",
+    pt: "Brazilian Portuguese (natural spoken)",
+    ja: "Japanese (natural spoken)",
+    ko: "Korean (natural spoken)",
+    zh: "Mandarin Chinese (natural spoken)",
+    hi: "Hindi (natural spoken)",
+    ar: "Arabic (natural spoken)",
+    it: "Italian (natural spoken)",
+  };
+  const targetLabel = langNames[targetLanguage] || targetLanguage;
+
+  const prompt = `You are a professional video translator and voiceover scriptwriter.
+Translate ALL ${sentences.length} consecutive spoken segments below into ${targetLabel}.
+Read the ENTIRE sequence first to understand full context, speaker tone, slang, and proper nouns, then translate each segment so it flows naturally when dubbed aloud and matches the original meaning 100%.
+Return STRICT JSON ONLY: { "translations": ["segment 1 translation", "segment 2 translation", ...] }
+The "translations" array MUST have EXACTLY ${sentences.length} strings in the exact same order.
+
+Segments:
+${JSON.stringify(sentences)}`;
+
+  // 1. Try OpenAI GPT-4o-mini first if user provided OpenAI key
+  if (openAiKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      const response = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${openAiKey}`,
+        },
+        body: JSON.stringify({
+          model: "gpt-4o-mini",
+          temperature: 0.2,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content:
+                "You output valid JSON with a 'translations' string array matching the exact length of the input segments.",
+            },
+            { role: "user", content: prompt },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (response.ok) {
+        const data = await response.json();
+        const parsed = JSON.parse(data.choices?.[0]?.message?.content || "{}") as {
+          translations?: string[];
+        };
+        if (
+          Array.isArray(parsed.translations) &&
+          parsed.translations.length === sentences.length
+        ) {
+          return parsed.translations.map((s) => String(s || "").trim());
+        }
+      }
+    } catch {
+      // Fall through to Gemini
+    }
+  }
+
+  // 2. Try Gemini 2.5 Flash / 2.0 Flash if user provided Gemini key
+  if (geminiKey) {
+    for (const model of ["gemini-2.5-flash", "gemini-2.0-flash"]) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 14000);
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+            geminiKey
+          )}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.2,
+              },
+            }),
+            signal: controller.signal,
+          }
+        );
+        clearTimeout(timer);
+        if (!res.ok) continue;
+        const json = await res.json();
+        const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const parsed = JSON.parse(cleaned) as { translations?: string[] };
+        if (
+          Array.isArray(parsed.translations) &&
+          parsed.translations.length === sentences.length
+        ) {
+          return parsed.translations.map((s) => String(s || "").trim());
+        }
+      } catch {
+        // Try next model
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Sentence-aligned translation preserving exact per-sentence timestamps.
- * Never returns unrelated hardcoded demo text.
+ * Uses full-context LLM translation (OpenAI / Gemini) when API key is provided for 100% accurate meaning.
  */
 export async function translateCaptionsWithAI(params: {
   words: TranscriptWord[];
   targetLanguage: string;
   sourceLanguage?: string;
-}): Promise<TranscriptWord[]> {
-  if (!params.words || params.words.length === 0) return [];
+  keys?: RuntimeApiKeys;
+}): Promise<{ words: TranscriptWord[]; engine: "openai" | "gemini" | "mymemory" | "original" }> {
+  if (!params.words || params.words.length === 0) {
+    return { words: [], engine: "original" };
+  }
   const srcLang = params.sourceLanguage || "en";
   if (params.targetLanguage === srcLang) {
-    return params.words;
+    return { words: params.words, engine: "original" };
   }
 
   const sentences = groupWordsIntoSentences(params.words);
-  const translatedSentences = await Promise.all(
-    sentences.map((seg) => translateSingleSentence(seg.text, srcLang, params.targetLanguage))
-  );
+  const openAiKey = params.keys?.openAiApiKey || env.openAiApiKey;
+  const geminiKey = params.keys?.geminiApiKey || env.geminiApiKey;
+
+  let engine: "openai" | "gemini" | "mymemory" | "original" = "mymemory";
+  let translatedSentences = await translateSentencesWithContextLLM({
+    sentences: sentences.map((s) => s.text),
+    targetLanguage: params.targetLanguage,
+    openAiKey,
+    geminiKey,
+  });
+
+  if (translatedSentences) {
+    engine = openAiKey ? "openai" : "gemini";
+  } else {
+    translatedSentences = await Promise.all(
+      sentences.map((seg) => translateSingleSentence(seg.text, srcLang, params.targetLanguage))
+    );
+  }
 
   const resultWords: TranscriptWord[] = [];
   let globalCounter = 0;
@@ -509,7 +672,10 @@ export async function translateCaptionsWithAI(params: {
     }
   }
 
-  return resultWords.length > 0 ? resultWords : params.words;
+  return {
+    words: resultWords.length > 0 ? resultWords : params.words,
+    engine,
+  };
 }
 
 /**

@@ -21,6 +21,7 @@ import { AppShell } from "@/components/app-shell";
 import { NewProjectModal } from "@/components/new-project-modal";
 import { useToast } from "@/components/providers";
 import { Badge, Button, Skeleton } from "@/components/ui/primitives";
+import { getApiKeyHeaders } from "@/lib/api-keys";
 import { cn, extractYouTubeVideoId, formatDuration, formatRelativeDate } from "@/lib/utils";
 import type { ProjectRecord, ProjectStatus, SystemCapabilities, UserRecord } from "@/types";
 
@@ -75,7 +76,10 @@ export default function DashboardPage() {
 
   const fetchProjects = useCallback(async () => {
     try {
-      const res = await fetch("/api/projects", { cache: "no-store" });
+      const res = await fetch("/api/projects", {
+        cache: "no-store",
+        headers: getApiKeyHeaders(),
+      });
       const data = await res.json();
       setProjects(data.projects || []);
       setUser(data.user || null);
@@ -117,6 +121,7 @@ export default function DashboardPage() {
             });
             const res = await fetch(`/api/projects/${proj.id}/status?${qs.toString()}`, {
               cache: "no-store",
+              headers: getApiKeyHeaders(),
             });
             if (!res.ok) return null;
             return await res.json();

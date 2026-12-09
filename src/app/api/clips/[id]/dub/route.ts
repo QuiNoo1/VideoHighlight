@@ -1,43 +1,107 @@
 import { NextResponse } from "next/server";
-import { env } from "@/lib/env";
 import { groupWordsIntoSentences, translateCaptionsWithAI } from "@/lib/pipeline/ai";
+import { pcm16ToWavDataUrl, resolveRuntimeApiKeys, type RuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import type { DubbingSegment, TranscriptWord } from "@/types";
 
-async function synthesizeSegmentMp3(params: {
+const ELEVENLABS_VOICE_MAP: Record<string, string> = {
+  nova: "EXAVITQu4vr4xnSDxMaL", // Sarah (warm clear female)
+  shimmer: "21m00Tcm4TlvDq8ikWAM", // Rachel (expressive female)
+  onyx: "pNInz6obpgDQGcFmaJgB", // Adam (deep narrator male)
+  echo: "ErXwobaYiN019PkySvjV", // Antoni (podcast male)
+  alloy: "TxGEqnHWrfWFTfGW9XjX", // Josh (balanced)
+};
+
+const GEMINI_VOICE_MAP: Record<string, string> = {
+  nova: "Kore",
+  shimmer: "Aoede",
+  onyx: "Charon",
+  echo: "Puck",
+  alloy: "Zephyr",
+};
+
+async function synthesizeSegmentAudio(params: {
   text: string;
   language: string;
   voice: string;
   speed: number;
-}): Promise<{ audioDataUrl: string | null; engine: "openai-tts" | "neural-mp3" | "browser" }> {
+  keys: RuntimeApiKeys;
+}): Promise<{
+  audioDataUrl: string | null;
+  engine: "elevenlabs" | "openai-tts" | "gemini-tts" | "neural-mp3" | "browser";
+}> {
   const cleanText = params.text.replace(/\s+/g, " ").trim();
   if (!cleanText) return { audioDataUrl: null, engine: "browser" };
 
-  // 1. OpenAI Studio TTS when OPENAI_API_KEY is configured
-  if (env.openAiApiKey) {
+  // 1. ElevenLabs Multilingual v2 (studio-grade voiceover)
+  if (params.keys.elevenLabsApiKey) {
+    try {
+      const voiceId = ELEVENLABS_VOICE_MAP[params.voice] || ELEVENLABS_VOICE_MAP.nova;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "xi-api-key": params.keys.elevenLabsApiKey,
+          Accept: "audio/mpeg",
+        },
+        body: JSON.stringify({
+          text: cleanText.slice(0, 600),
+          model_id: "eleven_multilingual_v2",
+          voice_settings: {
+            stability: 0.45,
+            similarity_boost: 0.78,
+            style: 0.25,
+            use_speaker_boost: true,
+          },
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 250) {
+          return {
+            audioDataUrl: `data:audio/mpeg;base64,${buf.toString("base64")}`,
+            engine: "elevenlabs",
+          };
+        }
+      }
+    } catch {
+      // Fall through to OpenAI / Gemini
+    }
+  }
+
+  // 2. OpenAI TTS-1-HD (natural studio voice)
+  if (params.keys.openAiApiKey) {
     try {
       const openaiVoice = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"].includes(
         params.voice
       )
         ? params.voice
         : "nova";
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
       const ttsRes = await fetch("https://api.openai.com/v1/audio/speech", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${env.openAiApiKey}`,
+          Authorization: `Bearer ${params.keys.openAiApiKey}`,
         },
         body: JSON.stringify({
-          model: "tts-1",
+          model: "tts-1-hd",
           voice: openaiVoice,
           input: cleanText.slice(0, 600),
           speed: Math.min(2.0, Math.max(0.5, params.speed)),
           response_format: "mp3",
         }),
+        signal: controller.signal,
       });
+      clearTimeout(timer);
       if (ttsRes.ok) {
         const buf = Buffer.from(await ttsRes.arrayBuffer());
-        if (buf.length > 200) {
+        if (buf.length > 250) {
           return {
             audioDataUrl: `data:audio/mpeg;base64,${buf.toString("base64")}`,
             engine: "openai-tts",
@@ -45,11 +109,63 @@ async function synthesizeSegmentMp3(params: {
         }
       }
     } catch {
-      // Fall through to free MP3 TTS
+      // Fall through to Gemini TTS
     }
   }
 
-  // 2. Real MP3 TTS (audio/mpeg) for every language (Vietnamese, English, Japanese, Korean, etc.)
+  // 3. Gemini 2.5 Flash Preview TTS (free-tier friendly studio voiceover in 24+ languages incl. Vietnamese!)
+  if (params.keys.geminiApiKey) {
+    try {
+      const geminiVoice = GEMINI_VOICE_MAP[params.voice] || "Kore";
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(
+          params.keys.geminiApiKey
+        )}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `Read the following short-form video narration naturally, clearly, and expressively:\n${cleanText.slice(0, 450)}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: geminiVoice },
+                },
+              },
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = await res.json();
+        const inline = json?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          const mime = String(inline.mimeType || "");
+          const dataUrl = mime.includes("L16") || mime.includes("pcm")
+            ? pcm16ToWavDataUrl(inline.data, 24000, 1)
+            : `data:${mime || "audio/wav"};base64,${inline.data}`;
+          return { audioDataUrl: dataUrl, engine: "gemini-tts" };
+        }
+      }
+    } catch {
+      // Fall through to free Neural MP3
+    }
+  }
+
+  // 4. Free Neural MP3 fallback (works without any API key)
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -84,7 +200,11 @@ async function synthesizeSegmentMp3(params: {
   return { audioDataUrl: null, engine: "browser" };
 }
 
-function buildWordsFromCustomScript(script: string, totalDuration: number, lang: string): TranscriptWord[] {
+function buildWordsFromCustomScript(
+  script: string,
+  totalDuration: number,
+  lang: string
+): TranscriptWord[] {
   const tokens = script.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
   const step = Math.max(0.18, (totalDuration - 0.4) / tokens.length);
@@ -106,6 +226,7 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
+    const keys = resolveRuntimeApiKeys(request);
     const body = await request.json();
     const {
       targetLanguage = "vi",
@@ -135,48 +256,70 @@ export async function POST(
 
     const totalDur = Math.max(5, clip.endSeconds - clip.startSeconds);
 
-    // 1. Resolve accurate words for targetLanguage
+    // 1. Resolve accurate words for targetLanguage using context-aware AI translation
     let dubbedWords: TranscriptWord[] = clip.transcriptWords;
+    let translationEngine = "original";
+
     if (typeof customScript === "string" && customScript.trim().length > 0) {
       dubbedWords = buildWordsFromCustomScript(customScript, totalDur, targetLanguage);
+      translationEngine = "custom";
     } else if (targetLanguage !== "en") {
       const cached = !forceRetranslate ? clip.translatedWords?.[targetLanguage] : undefined;
       if (cached && cached.length > 0) {
         dubbedWords = cached;
+        translationEngine = "cached";
       } else {
-        dubbedWords = await translateCaptionsWithAI({
+        const translated = await translateCaptionsWithAI({
           words: clip.transcriptWords,
           targetLanguage,
           sourceLanguage: "en",
+          keys,
         });
+        dubbedWords = translated.words;
+        translationEngine = translated.engine;
       }
     }
 
-    // 2. Group into sentence segments and synthesize REAL MP3 audio per sentence in parallel
+    // 2. Group into sentence segments and synthesize REAL studio audio per sentence
     const sentences = groupWordsIntoSentences(dubbedWords);
-    let primaryEngine: "openai-tts" | "neural-mp3" | "browser" = "browser";
+    let primaryEngine: "elevenlabs" | "openai-tts" | "gemini-tts" | "neural-mp3" | "browser" =
+      "browser";
 
-    const dubbingSegments: DubbingSegment[] = await Promise.all(
-      sentences.map(async (seg) => {
-        const tts = await synthesizeSegmentMp3({
-          text: seg.text,
-          language: targetLanguage,
-          voice,
-          speed,
-        });
-        if (tts.engine === "openai-tts") primaryEngine = "openai-tts";
-        else if (tts.engine === "neural-mp3" && primaryEngine !== "openai-tts") {
-          primaryEngine = "neural-mp3";
-        }
-        return {
-          index: seg.index,
-          start: seg.start,
-          end: seg.end,
-          text: seg.text,
-          audioDataUrl: tts.audioDataUrl,
-        };
-      })
-    );
+    // Limit concurrency to 3 for ElevenLabs/Gemini rate limits while staying fast
+    const dubbingSegments: DubbingSegment[] = [];
+    for (let i = 0; i < sentences.length; i += 3) {
+      const batch = sentences.slice(i, i + 3);
+      const batchRes = await Promise.all(
+        batch.map(async (seg) => {
+          const tts = await synthesizeSegmentAudio({
+            text: seg.text,
+            language: targetLanguage,
+            voice,
+            speed,
+            keys,
+          });
+          if (tts.engine === "elevenlabs") primaryEngine = "elevenlabs";
+          else if (tts.engine === "openai-tts" && primaryEngine !== "elevenlabs") {
+            primaryEngine = "openai-tts";
+          } else if (
+            tts.engine === "gemini-tts" &&
+            !["elevenlabs", "openai-tts"].includes(primaryEngine)
+          ) {
+            primaryEngine = "gemini-tts";
+          } else if (tts.engine === "neural-mp3" && primaryEngine === "browser") {
+            primaryEngine = "neural-mp3";
+          }
+          return {
+            index: seg.index,
+            start: seg.start,
+            end: seg.end,
+            text: seg.text,
+            audioDataUrl: tts.audioDataUrl,
+          };
+        })
+      );
+      dubbingSegments.push(...batchRes);
+    }
 
     const mp3ReadyCount = dubbingSegments.filter((s) => Boolean(s.audioDataUrl)).length;
 
@@ -209,6 +352,7 @@ export async function POST(
     return NextResponse.json({
       clip: updatedClip,
       engine: primaryEngine,
+      translationEngine,
       segmentCount: dubbingSegments.length,
       mp3ReadyCount,
       script: dubbedWords.map((w) => w.word).join(" "),

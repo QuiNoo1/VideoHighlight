@@ -1,4 +1,5 @@
 import { generateViralClipsForProject } from "@/lib/pipeline/ai";
+import type { RuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import { uid } from "@/lib/utils";
 import type { ClipRecord, ProjectRecord, ProjectStatus } from "@/types";
@@ -30,7 +31,7 @@ function updateProjectStage(
   });
 }
 
-async function finalizeProjectClips(projectId: string): Promise<void> {
+async function finalizeProjectClips(projectId: string, keys?: RuntimeApiKeys): Promise<void> {
   const inFlight = getFinalizingMap();
   const existing = inFlight.get(projectId);
   if (existing) {
@@ -48,6 +49,7 @@ async function finalizeProjectClips(projectId: string): Promise<void> {
         sourceUrl: project.sourceUrl,
         durationSeconds: project.durationSeconds || 720,
         sourceLanguage: project.sourceLanguage,
+        keys,
       });
 
       mutateDb((db) => {
@@ -124,7 +126,8 @@ async function finalizeProjectClips(projectId: string): Promise<void> {
  * projects NEVER stall at 86% (or any intermediate stage) in serverless production.
  */
 export async function advanceProjectPipelineIfNeeded(
-  projectId: string
+  projectId: string,
+  keys?: RuntimeApiKeys
 ): Promise<ProjectRecord | null> {
   const db = getDb();
   const project = db.projects.find((p) => p.id === projectId);
@@ -165,19 +168,19 @@ export async function advanceProjectPipelineIfNeeded(
       `Reframing ${project.aspectRatio} active speaker & syncing animated captions...`
     );
   } else {
-    await finalizeProjectClips(projectId);
+    await finalizeProjectClips(projectId, keys);
   }
 
   return getDb().projects.find((p) => p.id === projectId) || null;
 }
 
-export async function advanceAllActiveProjects(): Promise<void> {
+export async function advanceAllActiveProjects(keys?: RuntimeApiKeys): Promise<void> {
   const activeIds = getDb()
     .projects.filter((p) => p.status !== "READY" && p.status !== "FAILED")
     .map((p) => p.id);
 
   if (activeIds.length === 0) return;
-  await Promise.all(activeIds.map((id) => advanceProjectPipelineIfNeeded(id)));
+  await Promise.all(activeIds.map((id) => advanceProjectPipelineIfNeeded(id, keys)));
 }
 
 /**

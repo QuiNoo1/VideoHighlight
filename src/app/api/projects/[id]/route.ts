@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { advanceProjectPipelineIfNeeded } from "@/lib/queue";
+import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 
 export async function GET(
@@ -51,7 +52,7 @@ export async function GET(
       }
     });
   }
-  await advanceProjectPipelineIfNeeded(id);
+  await advanceProjectPipelineIfNeeded(id, resolveRuntimeApiKeys(request));
   const db = getDb();
   const project = db.projects.find((p) => p.id === id);
 

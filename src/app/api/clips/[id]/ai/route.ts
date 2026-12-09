@@ -6,8 +6,10 @@ import {
 } from "@/lib/pipeline/ai";
 import {
   extractViralClipsFromRealTranscript,
+  extractViralClipsWithGeminiYouTube,
   fetchRealYouTubeTranscript,
 } from "@/lib/pipeline/youtube-transcript";
+import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb } from "@/lib/store";
 import { extractYouTubeVideoId } from "@/lib/utils";
 import type { SocialPlatform } from "@/types";
@@ -17,6 +19,7 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
+  const keys = resolveRuntimeApiKeys(request);
   const body = await request.json();
   const action = body.action as string;
 
@@ -52,10 +55,12 @@ export async function POST(
   }
 
   if (action === "translate_captions") {
-    const targetLanguage = (body.targetLanguage as string) || "es";
-    const translatedWords = await translateCaptionsWithAI({
+    const targetLanguage = (body.targetLanguage as string) || "vi";
+    const translated = await translateCaptionsWithAI({
       words: clip.transcriptWords,
       targetLanguage,
+      sourceLanguage: "en",
+      keys,
     });
 
     const updated = mutateDb((state) => {
@@ -65,7 +70,7 @@ export async function POST(
       if (targetLanguage !== "en") {
         target.translatedWords = {
           ...(target.translatedWords || {}),
-          [targetLanguage]: translatedWords,
+          [targetLanguage]: translated.words,
         };
       }
       target.updatedAt = new Date().toISOString();
@@ -75,7 +80,8 @@ export async function POST(
     return NextResponse.json({
       clip: updated,
       language: targetLanguage,
-      words: translatedWords,
+      engine: translated.engine,
+      words: translated.words,
     });
   }
 
@@ -96,27 +102,54 @@ export async function POST(
     const ytId = extractYouTubeVideoId(sourceUrl);
     if (!ytId) {
       return NextResponse.json(
-        { error: "This project does not have a YouTube URL to sync." },
+        { error: "Project này chưa có link YouTube để đồng bộ transcript." },
         { status: 400 }
       );
     }
 
-    const real = await fetchRealYouTubeTranscript(ytId, project?.sourceLanguage || "en");
-    if (!real || real.words.length < 10) {
-      return NextResponse.json(
-        { error: "Could not extract captions from this YouTube video (captions may be disabled)." },
-        { status: 404 }
-      );
+    let freshClips: Array<{
+      title: string;
+      viralityScore: number;
+      viralityReason: string;
+      startSeconds: number;
+      endSeconds: number;
+      hookTitle: string;
+      hookCta: string;
+      transcriptWords: typeof clip.transcriptWords;
+    }> = [];
+    let sourceEngine: "supadata" | "youtube-xml" | "gemini-video" = "youtube-xml";
+
+    // 1. Try Supadata / Direct YouTube XML first
+    const real = await fetchRealYouTubeTranscript(ytId, project?.sourceLanguage || "en", keys);
+    if (real && real.words.length >= 10) {
+      sourceEngine = keys.supadataApiKey ? "supadata" : "youtube-xml";
+      freshClips = extractViralClipsFromRealTranscript({
+        words: real.words,
+        durationSeconds: real.durationSeconds,
+        videoTitle: real.title || project?.title || "YouTube Video",
+      });
     }
 
-    // Re-sync ALL clips of this project from the real YouTube transcript so every clip matches 100%
-    const freshClips = extractViralClipsFromRealTranscript({
-      words: real.words,
-      durationSeconds: real.durationSeconds,
-      videoTitle: real.title || project?.title || "YouTube Video",
-    });
+    // 2. Fallback to Gemini Video-Native YouTube Understanding (immune to Vercel datacenter IP blocks!)
+    if (freshClips.length === 0 && keys.geminiApiKey) {
+      sourceEngine = "gemini-video";
+      freshClips = await extractViralClipsWithGeminiYouTube({
+        videoId: ytId,
+        geminiApiKey: keys.geminiApiKey,
+        videoTitle: project?.title || "YouTube Video",
+        sourceLanguage: project?.sourceLanguage,
+      });
+    }
+
     if (freshClips.length === 0) {
-      return NextResponse.json({ error: "No speech segment found." }, { status: 404 });
+      return NextResponse.json(
+        {
+          error:
+            "YouTube đang chặn lấy phụ đề từ IP máy chủ Vercel. Hãy bấm nút 'API Keys' ở góc trên và dán Gemini API Key (miễn phí tại aistudio.google.com) hoặc Supadata API Key để đọc video YouTube trực tiếp 100%!",
+          needsApiKey: true,
+        },
+        { status: 422 }
+      );
     }
 
     const updated = mutateDb((state) => {
@@ -150,6 +183,7 @@ export async function POST(
     return NextResponse.json({
       clip: updated.activeUpdated,
       clips: updated.allClips,
+      engine: sourceEngine,
       wordCount: freshClips[0].transcriptWords.length,
     });
   }

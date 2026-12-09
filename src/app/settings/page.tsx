@@ -7,6 +7,7 @@ import {
   Coins,
   CreditCard,
   Crown,
+  KeyRound,
   Link2,
   Loader2,
   Palette,
@@ -15,6 +16,7 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
+import { ApiKeysForm } from "@/components/api-keys-panel";
 import { AppShell } from "@/components/app-shell";
 import { useToast } from "@/components/providers";
 import { Badge, Button, Skeleton } from "@/components/ui/primitives";
@@ -31,7 +33,7 @@ import type {
   UserRecord,
 } from "@/types";
 
-type SettingsTab = "brand" | "accounts" | "billing";
+type SettingsTab = "brand" | "apikeys" | "accounts" | "billing";
 
 function SettingsContent() {
   const searchParams = useSearchParams();
@@ -39,7 +41,7 @@ function SettingsContent() {
 
   const initialTab = (searchParams.get("tab") as SettingsTab) || "brand";
   const [tab, setTab] = useState<SettingsTab>(
-    ["brand", "accounts", "billing"].includes(initialTab) ? initialTab : "brand"
+    ["brand", "apikeys", "accounts", "billing"].includes(initialTab) ? initialTab : "brand"
   );
 
   const [user, setUser] = useState<UserRecord | null>(null);
@@ -206,6 +208,7 @@ function SettingsContent() {
             {(
               [
                 { id: "brand", label: "Brand Kit", icon: Palette },
+                { id: "apikeys", label: "AI API Keys", icon: KeyRound },
                 { id: "accounts", label: "Social Accounts", icon: Link2 },
                 { id: "billing", label: "Billing & Credits", icon: CreditCard },
               ] as const
@@ -479,6 +482,21 @@ function SettingsContent() {
                     </div>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* TAB 1B: AI API KEYS (BYOK) */}
+            {tab === "apikeys" && (
+              <div className="rounded-2xl border border-border bg-card p-6">
+                <div className="mb-5">
+                  <h2 className="font-display font-bold text-lg text-foreground">
+                    AI API Keys (Transcript Thật · Dịch Chuẩn Ngữ Cảnh · Lồng Tiếng Studio)
+                  </h2>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    Nhập trực tiếp trên web mà không cần sửa `.env` hay deploy lại Vercel.
+                  </p>
+                </div>
+                <ApiKeysForm />
               </div>
             )}
 

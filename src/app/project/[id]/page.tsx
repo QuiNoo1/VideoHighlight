@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Flame,
   Gamepad2,
+  KeyRound,
   Languages,
   Layers,
   Loader2,
@@ -28,10 +29,12 @@ import {
   Wand2,
   ZoomIn,
 } from "lucide-react";
+import { ApiKeysModal } from "@/components/api-keys-panel";
 import { ClipPreviewPlayer } from "@/components/editor/clip-preview-player";
 import { ScheduleClipModal } from "@/components/editor/schedule-clip-modal";
 import { useToast } from "@/components/providers";
 import { Badge, Button, Modal, Skeleton, Switch } from "@/components/ui/primitives";
+import { getApiKeyHeaders, hasAnyConfiguredKey, loadUserApiKeys } from "@/lib/api-keys";
 import {
   CAPTION_TEMPLATES,
   DUBBING_VOICE_PRESETS,
@@ -103,10 +106,16 @@ function ProjectEditorContent() {
     };
   }, []);
 
-  // Export & Schedule Modals
+  // Export, Schedule & API Keys Modals
   const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [apiKeysOpen, setApiKeysOpen] = useState(false);
+  const [hasKeys, setHasKeys] = useState(false);
+
+  useEffect(() => {
+    setHasKeys(hasAnyConfiguredKey(loadUserApiKeys()));
+  }, []);
 
   const loadProject = useCallback(async () => {
     if (!projectId) return;
@@ -115,7 +124,10 @@ function ProjectEditorContent() {
       if (ytQueryParam) qs.set("v", ytQueryParam);
       if (titleQueryParam) qs.set("title", titleQueryParam);
       const queryStr = qs.toString() ? `?${qs.toString()}` : "";
-      const res = await fetch(`/api/projects/${projectId}${queryStr}`, { cache: "no-store" });
+      const res = await fetch(`/api/projects/${projectId}${queryStr}`, {
+        cache: "no-store",
+        headers: getApiKeyHeaders(),
+      });
       if (!res.ok) throw new Error("Project not found");
       const data = await res.json();
       setProject(data.project);
@@ -239,7 +251,7 @@ function ProjectEditorContent() {
     try {
       const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getApiKeyHeaders() },
         body: JSON.stringify({ action: "translate_captions", targetLanguage }),
       });
       const data = await res.json();
@@ -248,9 +260,15 @@ function ProjectEditorContent() {
         setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
       }
       const langLabel = LANGUAGES.find((l) => l.code === targetLanguage)?.label || targetLanguage;
+      const engLabel =
+        data.engine === "openai"
+          ? "GPT-4o Context AI"
+          : data.engine === "gemini"
+            ? "Gemini Context AI"
+            : "MyMemory";
       toast({
-        title: `Captions translated to ${langLabel}`,
-        description: "Word-by-word timestamps automatically preserved.",
+        title: `Đã dịch sang ${langLabel} (${engLabel})`,
+        description: "Giữ chuẩn mốc thời gian từng câu.",
         variant: "success",
       });
     } catch {
@@ -269,14 +287,19 @@ function ProjectEditorContent() {
         (ytQueryParam ? `https://www.youtube.com/watch?v=${ytQueryParam}` : undefined);
       const res = await fetch(`/api/clips/${activeClip.id}/ai`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getApiKeyHeaders() },
         body: JSON.stringify({
           action: "sync_youtube_transcript",
           sourceUrl: resolvedSourceUrl,
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Sync failed");
+      if (!res.ok) {
+        if (data.needsApiKey) {
+          setApiKeysOpen(true);
+        }
+        throw new Error(data.error || "Sync failed");
+      }
       if (Array.isArray(data.clips) && data.clips.length > 0) {
         setClips(data.clips);
         setCurrentTime(0);
@@ -284,8 +307,14 @@ function ProjectEditorContent() {
         setClips((prev) => prev.map((c) => (c.id === activeClip.id ? data.clip : c)));
         setCurrentTime(0);
       }
+      const engineName =
+        data.engine === "gemini-video"
+          ? "Gemini Video AI"
+          : data.engine === "supadata"
+            ? "Supadata API"
+            : "YouTube Captions";
       toast({
-        title: `Đã đồng bộ ${data.wordCount || 0} từ thật từ YouTube!`,
+        title: `Đã đồng bộ ${data.wordCount || 0} từ thật (${engineName})!`,
         description: "Toàn bộ 4 clips đã khớp đúng nội dung & mốc thời gian gốc của video.",
         variant: "success",
       });
@@ -310,7 +339,7 @@ function ProjectEditorContent() {
     try {
       const res = await fetch(`/api/clips/${activeClip.id}/dub`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getApiKeyHeaders() },
         body: JSON.stringify({
           targetLanguage,
           voice: activeClip.dubbingVoice || "nova",
@@ -331,11 +360,19 @@ function ProjectEditorContent() {
         setDubScriptDraft(data.script);
       }
       const langName = LANGUAGES.find((l) => l.code === targetLanguage)?.label || targetLanguage;
+      const engineBadge =
+        data.engine === "elevenlabs"
+          ? "ElevenLabs Studio"
+          : data.engine === "openai-tts"
+            ? "OpenAI TTS-1-HD"
+            : data.engine === "gemini-tts"
+              ? "Gemini Studio TTS"
+              : "Neural MP3";
       toast({
-        title: `Lồng tiếng AI (${langName}) đã sẵn sàng!`,
+        title: `Lồng tiếng ${engineBadge} (${langName}) sẵn sàng!`,
         description:
           data.mp3ReadyCount > 0
-            ? `Đã tạo xong ${data.mp3ReadyCount}/${data.segmentCount} câu audio MP3 thật. Bấm Play trên video để nghe!`
+            ? `Đã tạo ${data.mp3ReadyCount}/${data.segmentCount} câu audio thật (dịch: ${data.translationEngine}). Bấm Play để nghe!`
             : "Đã dịch xong và bật giọng đọc đồng bộ. Bấm Play để nghe ngay!",
         variant: "success",
       });
@@ -501,6 +538,19 @@ function ProjectEditorContent() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setApiKeysOpen(true)}
+            className={cn(
+              hasKeys
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+            )}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{hasKeys ? "API Keys ✓" : "API Keys"}</span>
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -816,6 +866,41 @@ function ProjectEditorContent() {
                       Sync Real YT
                     </button>
                   </div>
+                  {/* Clear transcript source warning when Vercel was blocked by YouTube */}
+                  {activeClip.transcriptSource !== "youtube" && (
+                    <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
+                      <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 leading-relaxed">
+                        ⚠️ Đang hiển thị transcript mẫu vì YouTube chặn IP máy chủ Vercel. Dán{" "}
+                        <strong>Gemini API Key (miễn phí)</strong> hoặc{" "}
+                        <strong>Supadata Key</strong> rồi bấm <strong>Sync Real YT</strong> để lấy
+                        đúng 100% lời thoại thật!
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="brand"
+                          onClick={() => setApiKeysOpen(true)}
+                          className="h-7 text-[11px]"
+                        >
+                          <KeyRound className="w-3 h-3" />
+                          Nhập API Key
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={handleSyncRealTranscript}
+                          disabled={syncingTranscript}
+                          className="h-7 text-[11px]"
+                        >
+                          <RefreshCw
+                            className={cn("w-3 h-3", syncingTranscript && "animate-spin")}
+                          />
+                          Thử Sync Lại
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="rounded-xl border border-border bg-background p-3.5 flex flex-wrap gap-1.5 leading-relaxed">
                     {displayWords.map((w) => {
                       const isCurrent = currentTime >= w.start && currentTime <= w.end + 0.12;
@@ -1524,6 +1609,18 @@ function ProjectEditorContent() {
           projectTitle: project.title,
         }))}
         defaultClipId={activeClip.id}
+      />
+
+      {/* API Keys Modal */}
+      <ApiKeysModal
+        open={apiKeysOpen}
+        onClose={() => setApiKeysOpen(false)}
+        onSaved={(savedKeys) => {
+          setHasKeys(hasAnyConfiguredKey(savedKeys));
+          if (savedKeys.geminiApiKey || savedKeys.supadataApiKey) {
+            handleSyncRealTranscript();
+          }
+        }}
       />
     </div>
   );

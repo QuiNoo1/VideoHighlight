@@ -3,6 +3,7 @@ import path from "path";
 import { NextResponse } from "next/server";
 import { getSystemCapabilities } from "@/lib/env";
 import { advanceAllActiveProjects, enqueueProjectProcessing } from "@/lib/queue";
+import { resolveRuntimeApiKeys } from "@/lib/server-keys";
 import { getDb, mutateDb, DATA_DIR } from "@/lib/store";
 import { extractVideoTitleFromUrl, extractYouTubeVideoId, uid } from "@/lib/utils";
 import type { AspectRatio, CaptionTemplate, ProjectRecord, ProjectSourceType } from "@/types";
@@ -32,8 +33,8 @@ async function fetchYouTubeMetadata(url: string): Promise<{ title?: string; thum
   return { thumbnailUrl: fallbackThumb };
 }
 
-export async function GET() {
-  await advanceAllActiveProjects();
+export async function GET(request: Request) {
+  await advanceAllActiveProjects(resolveRuntimeApiKeys(request));
   const db = getDb();
   const projects = db.projects
     .map((p) => ({

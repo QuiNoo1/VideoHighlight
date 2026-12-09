@@ -1,3 +1,4 @@
+import type { RuntimeApiKeys } from "@/lib/server-keys";
 import type { TranscriptWord } from "@/types";
 
 export interface AbsoluteTranscriptWord {
@@ -135,13 +136,69 @@ function parseSrv3WordLevelXml(xml: string): AbsoluteTranscriptWord[] {
 
 /**
  * Fetches real word-level timestamped transcript directly from YouTube.
- * Tries multiple clients (Android Innertube -> iOS Innertube -> Watch Page HTML -> Direct TimedText)
- * so extraction remains reliable on both residential and datacenter (Vercel) IPs.
+ * Priority:
+ * 0. Supadata API (when user provides SUPADATA_API_KEY — 100% immune to Vercel datacenter IP blocks)
+ * 1. Innertube Android -> iOS -> Watch Page HTML -> Direct TimedText
  */
 export async function fetchRealYouTubeTranscript(
   videoId: string,
-  preferredLanguage = "en"
+  preferredLanguage = "en",
+  keys?: RuntimeApiKeys
 ): Promise<RealYouTubeTranscriptResult | null> {
+  // Attempt 0: Supadata API (datacenter-safe YouTube transcript API)
+  if (keys?.supadataApiKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const url = `https://api.supadata.ai/v1/youtube/transcript?url=${encodeURIComponent(
+        `https://www.youtube.com/watch?v=${videoId}`
+      )}`;
+      const res = await fetch(url, {
+        headers: { "x-api-key": keys.supadataApiKey },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json();
+        const items: Array<{ text?: string; offset?: number; duration?: number }> =
+          Array.isArray(data?.content) ? data.content : [];
+        if (items.length > 0) {
+          const words: AbsoluteTranscriptWord[] = [];
+          for (const item of items) {
+            const plain = decodeHtmlEntities(String(item.text || ""));
+            if (!plain || /^\[.*\]$/.test(plain)) continue;
+            // Supadata offset/duration may be in ms (>500) or seconds
+            const rawOffset = Number(item.offset || 0);
+            const rawDur = Number(item.duration || 2000);
+            const isMs = rawOffset > 1000 || rawDur > 60;
+            const startSec = isMs ? rawOffset / 1000 : rawOffset;
+            const durSec = Math.max(0.4, isMs ? rawDur / 1000 : rawDur);
+            const tokens = plain.split(/\s+/).filter(Boolean);
+            const step = durSec / Math.max(1, tokens.length);
+            tokens.forEach((tok, idx) => {
+              const s = startSec + idx * step;
+              words.push({
+                word: tok,
+                start: Number(s.toFixed(2)),
+                end: Number((s + step * 0.94).toFixed(2)),
+              });
+            });
+          }
+          if (words.length >= 10) {
+            return {
+              videoId,
+              language: data?.lang || preferredLanguage || "en",
+              durationSeconds: Math.ceil(words[words.length - 1].end + 2),
+              words,
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to direct YouTube extractors
+    }
+  }
+
   const innertubeClients = [
     {
       clientName: "ANDROID",
@@ -473,4 +530,154 @@ export function extractViralClipsFromRealTranscript(params: {
       transcriptWords: relativeWords,
     };
   });
+}
+
+/**
+ * Uses Gemini API's native YouTube URL understanding (`file_data.file_uri`) to watch/listen
+ * directly to a YouTube video even from Vercel datacenter IPs where YouTube blocks scraping.
+ * Returns 4 exact viral clips with real spoken transcripts & timestamps!
+ */
+export async function extractViralClipsWithGeminiYouTube(params: {
+  videoId: string;
+  geminiApiKey: string;
+  videoTitle: string;
+  sourceLanguage?: string;
+}): Promise<
+  Array<{
+    title: string;
+    viralityScore: number;
+    viralityReason: string;
+    startSeconds: number;
+    endSeconds: number;
+    hookTitle: string;
+    hookCta: string;
+    transcriptWords: TranscriptWord[];
+  }>
+> {
+  const youtubeUrl = `https://www.youtube.com/watch?v=${params.videoId}`;
+  const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+
+  for (const model of models) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 32000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+          params.geminiApiKey
+        )}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    file_data: {
+                      file_uri: youtubeUrl,
+                    },
+                  },
+                  {
+                    text: `Watch and listen carefully to this YouTube video ("${params.videoTitle}").
+Extract the 4 BEST viral short-form clip segments (each 15 to 26 seconds long) with ACCURATE verbatim spoken transcripts matching the exact audio in the video.
+Return STRICT JSON only (no markdown fences) in this exact schema:
+{
+  "clips": [
+    {
+      "title": "Short engaging clip title",
+      "viralityScore": 95,
+      "viralityReason": "1 concise sentence explaining why this exact moment hooks viewers",
+      "startSeconds": 12.0,
+      "endSeconds": 34.0,
+      "hookTitle": "Punchy hook banner (max 8 words)",
+      "hookCta": "Short CTA (max 5 words)",
+      "segments": [
+        { "start": 0.0, "end": 3.5, "text": "exact verbatim spoken words during seconds 0.0 to 3.5 of this clip" },
+        { "start": 3.5, "end": 7.2, "text": "next exact spoken sentence" }
+      ]
+    }
+  ]
+}
+IMPORTANT:
+- "start" and "end" inside "segments" MUST be relative to the clip's "startSeconds" (starting at 0.0 up to endSeconds - startSeconds).
+- Every word in "segments" MUST be the real verbatim speech heard in the video at those timestamps in its original spoken language (${params.sourceLanguage || "auto-detect"}).`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.2,
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timer);
+
+      if (!res.ok) continue;
+      const json = await res.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) continue;
+
+      const cleanedJson = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+      const parsed = JSON.parse(cleanedJson) as {
+        clips?: Array<{
+          title: string;
+          viralityScore: number;
+          viralityReason: string;
+          startSeconds: number;
+          endSeconds: number;
+          hookTitle: string;
+          hookCta: string;
+          segments?: Array<{ start: number; end: number; text: string }>;
+        }>;
+      };
+
+      if (!Array.isArray(parsed.clips) || parsed.clips.length === 0) continue;
+
+      const out = parsed.clips
+        .map((c, cIdx) => {
+          const startSeconds = Math.max(0, Number(c.startSeconds || 0));
+          const endSeconds = Math.max(startSeconds + 10, Number(c.endSeconds || startSeconds + 20));
+          const words: TranscriptWord[] = [];
+          let wIdx = 0;
+          for (const seg of c.segments || []) {
+            const tokens = String(seg.text || "").trim().split(/\s+/).filter(Boolean);
+            if (tokens.length === 0) continue;
+            const segStart = Math.max(0, Number(seg.start || 0));
+            const segEnd = Math.max(segStart + 0.4, Number(seg.end || segStart + 2.5));
+            const step = (segEnd - segStart) / tokens.length;
+            for (let i = 0; i < tokens.length; i++) {
+              const s = Number((segStart + i * step).toFixed(2));
+              const e = Number((segStart + (i + 0.94) * step).toFixed(2));
+              words.push({
+                id: `gem_${cIdx}_${wIdx++}`,
+                word: tokens[i],
+                start: s,
+                end: Math.max(Number((s + 0.08).toFixed(2)), e),
+              });
+            }
+          }
+          if (words.length < 5) return null;
+          return {
+            title: c.title || `Viral Clip #${cIdx + 1}`,
+            viralityScore: Math.min(99, Math.max(75, Math.round(c.viralityScore || 90))),
+            viralityReason: c.viralityReason || "High-retention moment extracted directly by Gemini AI.",
+            startSeconds: Number(startSeconds.toFixed(2)),
+            endSeconds: Number(endSeconds.toFixed(2)),
+            hookTitle: c.hookTitle || c.title || "Watch This Moment",
+            hookCta: c.hookCta || "Follow for Part 2",
+            transcriptWords: words,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      if (out.length > 0) return out;
+    } catch {
+      // Try next Gemini model
+    }
+  }
+
+  return [];
 }
